@@ -18,6 +18,17 @@ import (
 // 短一点:这一步是 best-effort,不该让用户的取消请求跟着它一起卡。
 const notifyTimeout = 3 * time.Second
 
+// touchInterval 同一个任务两次心跳之间的最小间隔。
+//
+// 不加节流的话,一个话痨 Agent 每秒推几十条进度事件,就是每秒几十条
+// UPDATE 打在同一行上 —— 行锁排队,还把 idx_tasks_status_updated
+// 搅得到处是死元组。而心跳要回答的问题只有一个:"这任务过去 N 分钟
+// 有没有动静",精确到秒毫无意义。
+//
+// 它必须远小于 reconcile.stale_after(默认 15 分钟),否则续命的频率
+// 追不上判死的窗口,长任务照样会被回收器误杀。
+const touchInterval = 30 * time.Second
+
 // TaskService 负责任务的读取、取消,以及消费 Agent 报上来的状态回调。
 type TaskService struct {
 	repo  *repository.Repository
@@ -108,6 +119,21 @@ func (s *TaskService) notifyCancel(ctx context.Context, taskUID, reason string) 
 	}
 }
 
+// CallbackResult 是一次回调带来的**结果内容**,和状态分开传。
+//
+// 合成一个结构体而不是继续往参数表上加 *string:两个相邻的可空字符串参数
+// 是典型的"传反了编译器也不吭声"的形状,而它们一个是给用户看的答复、
+// 一个是失败原因 —— 弄反了会把报错当成答案显示出来。
+type CallbackResult struct {
+	// ErrorMsg 只在 status=failed 时有意义。
+	ErrorMsg *string
+
+	// Output 只在 status=succeeded 时有意义,是 Agent 的最终答复。
+	// 在此之前这个值是被丢掉的,于是"任务成功了"能查到、
+	// "它到底答了什么"查不到,前端没法做对话界面。
+	Output *string
+}
+
 // HandleCallback 消费 Agent 报上来的任务状态,返回这条回调有没有真的改到行。
 //
 // applied=false 不是错误:任务已经是终态(最常见的是用户抢先取消了),
@@ -118,7 +144,7 @@ func (s *TaskService) notifyCancel(ctx context.Context, taskUID, reason string) 
 // 注意这里没有用户身份可用:调用方是 Agent,不是人。所以这个方法
 // 只能按 taskUID 推进状态,绝不能有任何"按入参当身份"的读写。
 func (s *TaskService) HandleCallback(ctx context.Context, taskUID, status string,
-	errMsg *string) (applied bool, err error) {
+	res CallbackResult) (applied bool, err error) {
 
 	if taskUID == "" {
 		return false, model.ErrTaskNotFound
@@ -128,9 +154,9 @@ func (s *TaskService) HandleCallback(ctx context.Context, taskUID, status string
 	case model.TaskRunning:
 		applied, err = s.repo.Task.MarkRunning(ctx, taskUID)
 	case model.TaskSucceeded:
-		applied, err = s.repo.Task.MarkSucceeded(ctx, taskUID)
+		applied, err = s.repo.Task.MarkSucceeded(ctx, taskUID, res.Output)
 	case model.TaskFailed:
-		applied, err = s.repo.Task.MarkFailed(ctx, taskUID, errMsg)
+		applied, err = s.repo.Task.MarkFailed(ctx, taskUID, res.ErrorMsg)
 	default:
 		// canceled 不在列表里是刻意的:取消只能由用户发起。
 		// 让 Agent 能把任务改成"已取消",等于给一个被攻破的 Agent
@@ -147,6 +173,40 @@ func (s *TaskService) HandleCallback(ctx context.Context, taskUID, status string
 		s.logIgnoredCallback(ctx, taskUID, status)
 	}
 	return applied, nil
+}
+
+// Heartbeat 给一个正在跑的任务续命,让回收器别把它当成卡住的。
+//
+// 只有 running 的任务会被续(见 repository.TaskRepo.Touch),而且有节流,
+// 所以调用方可以对**每一条**进度事件都调它,不用自己判断该不该调。
+//
+// 返回 error 只代表数据库出问题了。"没续上"(任务已经是终态、
+// 或者离上次续命不够久)不是错误,也不需要让调用方知道 ——
+// 这是尽力而为的一步:漏一次心跳最坏的结果是任务早 15 分钟被收掉,
+// 而为了它去打断事件处理反而更糟。
+func (s *TaskService) Heartbeat(ctx context.Context, taskUID string) error {
+	if taskUID == "" {
+		return nil
+	}
+	_, err := s.repo.Task.Touch(ctx, taskUID, time.Now().Add(-touchInterval))
+	return err
+}
+
+// IsRunning 报告这个任务现在是不是还在 running。
+//
+// 只给重发那条路用(TaskEventHandler.ShouldRetry):流断了要不要原样重发,
+// 取决于这个任务还在不在跑。用户取消过、或者回收器已经先收了尾的话,
+// 重发就是白烧一轮 LLM —— 跑出来的结果撞上 cas 也写不进去。
+//
+// 刻意不判 pending:走到重发这一步说明我们收到过事件,任务早该是 running 了。
+// 还停在 pending 意味着 started 那条 cas 没生效,那是另一个问题,
+// 不该由重发来掩盖。
+func (s *TaskService) IsRunning(ctx context.Context, taskUID string) (bool, error) {
+	t, err := s.repo.Task.GetByUID(ctx, taskUID)
+	if err != nil {
+		return false, err
+	}
+	return t.Status == model.TaskRunning, nil
 }
 
 // logIgnoredCallback 区分"迟到"和"根本不存在"。

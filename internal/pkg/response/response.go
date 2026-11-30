@@ -100,9 +100,44 @@ var errRules = []errRule{
 	// 用 40900 而不是 40000:请求本身没毛病,是资源的状态不允许。
 	{model.ErrTaskNotCancelable, CodeConflict, "任务已经结束,无法取消"},
 
+	// 建任务超出配额。用 42900 而不是 40000:请求本身没毛病,是"现在不行" ——
+	// 同样的请求过一个窗口就会成功,客户端应该退避重试而不是改参数。
+	//
+	// 文案里不带具体数字和窗口长度:那是运营策略,会改,而且逐个探测出来
+	// 对刷量的人是有用信息。真实数字在服务端日志里(TaskQuota.Check 的错误里带着)。
+	{model.ErrTaskQuotaExceeded, CodeQuotaExceeded, "任务创建过于频繁,请稍后再试"},
+
 	// 回调带来的状态不认识。这条基本只会在内部回调接口上出现,
 	// binding 的 oneof 已经挡过一层了。
 	{model.ErrTaskStatusInvalid, CodeInvalidParam, "任务状态不合法"},
+
+	// 执行器不可用 / 超时。用 503、504 而不是 500:这两种"过会儿再试有用",
+	// 而 500 的含义是"再试也一样"。混在一起的话,前端只能一律弹"系统错误"。
+	//
+	// 文案里不带地址、端口和 gRPC 状态码 —— 那些是内部拓扑,
+	// 翻译在 agentclient 那一层就已经把原文断掉了(见 translateGRPCError)。
+	{model.ErrAgentUnavailable, CodeUnavailable, "执行器暂时不可用,请稍后重试"},
+	{model.ErrAgentTimeout, CodeGatewayTimeout, "执行器响应超时,请稍后重试"},
+
+	// 执行器满了(并发任务数已达上限)。用 50301 而不是 50300:
+	// 两者对外都是"过会儿再试",但含义相反 —— 50300 是执行器连不上,
+	// 50301 是执行器好得很、只是排满了。前端要能分开:一个是等执行器
+	// 恢复,一个是等它腾出空位。
+	//
+	// **现在这条规则还轮不到建任务的 HTTP 响应上**:本次这个错误是
+	// **异步**到达的(任务已经建好,流里才报错),用户看到的是任务详情里的
+	// error_msg。登记它是为了 (a) 将来万一有同步路径返回它,不会掉进
+	// CodeInternal(50000 —— 那会让客户端以为服务坏了去重试,恰好是
+	// 并发满时最不该做的事);(b) 前端能区分「并发满了」和「Agent 挂了」。
+	{model.ErrAgentBusy, CodeAgentBusy, "执行器并发任务数已达上限,请稍后重试"},
+
+	// 实时推送(SSE)这两条。
+	//
+	// 50302 和 50303 都是**本服务自己**的容量/开关,不是执行器的问题 ——
+	// 客户端按业务码做处置时必须能分开:50302 该退避重试(等有连接被关掉),
+	// 50303 该改用轮询(重试多少次都没用)。
+	{model.ErrSSEOverloaded, CodeSSEOverloaded, "实时连接数已达上限,请稍后重试"},
+	{model.ErrSSEDisabled, CodeSSEDisabled, "实时推送未启用,请改用轮询获取进度"},
 
 	// model.ErrSessionExists / ErrTaskExists 故意不登记:
 	// 它们意味着 ULID 撞了,属于内部故障,不该让客户端看见细节。
