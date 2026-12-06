@@ -20,13 +20,17 @@ import (
 //
 // **为什么重发是安全的:Agent 侧本来就是照着"调用方会原样重发"写的。**
 // run_conversation 起手三步 —— ensure_session(幂等补 sessions 行)、
-// recover(从库里重建历史,顺带按 tool_call_id 从幂等表回填已执行工具的
-// 真结果补桩)、_turn_in_flight(上一轮没跑完就不再重复记用户那句话,
-// 直接从补桩后的历史续跑)。所以重发的代价被限制在"崩在哪一步就从哪一步
-// 接着跑",不是从头再烧一遍 LLM,更不会重复执行有副作用的工具。
+// load_context(从库里重建历史,顺带从幂等表回填已执行工具的真结果补桩)、
+// 按 task_uid 判断"是不是同一个任务的重发":最新一条 user 消息上存着它的
+// task_uid,相同就不再重复记用户那句话、不清零委派名额,直接从补桩后的历史
+// 续跑(任务其实已经跑完则直接返回已有答案,不再调 LLM);不同则是新任务。
+// 所以重发的代价被限制在"崩在哪一步就从哪一步接着跑",不是从头再烧一遍 LLM,
+// 更不会重复执行有副作用的工具。
 //
-// 钥匙是 session_id + input,不是 seq —— seq 在 Agent 那侧是
-// `itertools.count(1)`,每次 RunTask 都从 1 重新数,它是流内序号不是断点。
+// 钥匙是 task_uid(Agent 把它和用户消息一起落库),不是 transcript 的形状,
+// 也不是 session_id + input;重发必须带同一个 task_uid。seq 不是钥匙 ——
+// seq 在 Agent 那侧是 `itertools.count(1)`,每次 RunTask 都从 1 重新数,
+// 它是流内序号不是断点。
 const (
 	// maxStreamRetries 首发之外最多再发几次。
 	//
