@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 
@@ -21,7 +22,7 @@ type SessionService struct {
 	agent agentclient.Client
 
 	// quota 可以是 nil(表示这个部署不限额)。Check 是 nil 安全的,
-	// 所以下面两个建任务的方法里不用判空。
+	// 所以 StartTask 里不用判空。
 	quota *TaskQuota
 }
 
@@ -37,56 +38,15 @@ func NewSessionService(repo *repository.Repository, ag agentclient.Client,
 	return &SessionService{repo: repo, agent: ag, quota: quota}
 }
 
-// CreateWithFirstTask 在一个事务里建会话和它的首个任务,
-// 两个 ID 都在内部生成,调用方不用关心。
-func (s *SessionService) CreateWithFirstTask(ctx context.Context,
-	userID int64, title, input *string) (*model.Session, *model.Task, error) {
+// Create 只建一个空会话。
+//
+// 建会话不再附带首个任务:任务只能走 StartTask(POST /sessions/:id/tasks,
+// 带幂等键、直接返回事件流)。所以这里没有配额检查 —— 配额管的是"建任务",
+// 建一个空会话不花钱、不占 Agent。
+func (s *SessionService) Create(ctx context.Context, userID int64,
+	title *string) (*model.Session, error) {
 
-	// 配额检查放在最前面:后面每一步都要花钱或者占资源,
-	// 而这一步只是一次走索引的 COUNT。
-	if err := s.quota.Check(ctx, userID); err != nil {
-		return nil, nil, err
-	}
-
-	// input 为 nil 表示"先开一个空会话",这一趟不建任务,也就没什么可派发的。
-	// 空白串在 handler 那层已经被 CreateSessionReq.NormalizedInput 归成 nil ——
-	// 一个空 input 的任务照样会被原样交给 Agent,驱动一整轮什么都没有的 LLM 循环。
-	//
-	// 这里不把它当成坏请求返回错误:接口的契约就是两个字段都可空
-	// (见 dto.CreateSessionReq),建空会话是正常用法。真正必填的是
-	// CreateTaskReq.Input,那条在 handler 用 required,notblank 挡,回 40000。
-	var task *model.Task
-	if input != nil {
-		// 事务里只留数据库操作,ID 先在外面生成好
-		taskUID, err := ulid.New()
-		if err != nil {
-			return nil, nil, err
-		}
-		task = &model.Task{TaskUID: taskUID, UserID: userID, Input: input}
-	}
-
-	var sess *model.Session
-	err := s.repo.Transaction(ctx, func(r *repository.Repository) error {
-		var err error
-		if sess, err = r.Session.Create(ctx, userID, title); err != nil {
-			return err // 已翻译成 ErrUserNotFound / ErrSessionExists
-		}
-		if task == nil {
-			return nil
-		}
-		task.SessionID = sess.SessionID // 会话建出来才知道
-		return r.Task.Create(ctx, task)
-	})
-	if err != nil {
-		return nil, nil, err
-	}
-
-	if task == nil {
-		return sess, nil, nil
-	}
-
-	// 派发放在事务外面,理由见 dispatch 的注释。
-	return sess, s.dispatch(ctx, task), nil
+	return s.repo.Session.Create(ctx, userID, title) // 已翻译成 ErrUserNotFound / ErrSessionExists
 }
 
 // dispatch 把任务交给 Agent 去跑,返回派发之后的任务。
@@ -207,13 +167,40 @@ func (s *SessionService) SoftDelete(ctx context.Context, userID int64, sessionID
 	return nil
 }
 
-// CreateTaskWithSessionID 在指定会话下创建任务。
-func (s *SessionService) CreateTaskWithSessionID(ctx context.Context, userID int64,
-	sessionID string, input *string) (*model.Task, error) {
+// StartTask 在指定会话下建任务并派发,幂等键相同的重放直接返回原任务。
+//
+// 顺序是硬的:
+//
+//  1. mustOwn —— 归属校验最先。别人的会话在这里就是 404,
+//     后面的"键冲突 / 配额超限"都不会泄露给非主人。
+//  2. GetByIdemKey —— **查到就是重放**:校验会话和输入一致后原样返回,
+//     不查配额、不再派发。断线重连(同键重新 POST)走的就是这条,
+//     它只是想续上同一个任务的流,不该被配额挡住,更不该再起一个任务。
+//  3. 查不到才 quota.Check → 建任务 → 派发。
+//
+// ★ 并发同键靠唯一索引 uk_tasks_user_idem 仲裁,不靠先查后写:两个请求可能同时
+// 在第 2 步查不到,然后都去 INSERT,输的那个拿到 ErrTaskExists。此时再回查一次,
+// 按第 2 步处理 —— 赢家已经落库了,一定查得到。先查后写不加锁是有缝的,
+// 唯一约束才是真正的闸(八股:幂等靠唯一键 + 冲突回查,不靠应用层判断)。
+//
+// ★ 重放时 SessionID 和 Input 必须都一致,否则 ErrIdempotencyKeyReused(409)。
+// 只认键不比内容的话,客户端拿同一个键发了另一个请求,会悄悄拿到上一个任务的流,
+// 用户以为是新问题的回答,实际是旧问题的 —— 这种错位比报错更难发现。
+func (s *SessionService) StartTask(ctx context.Context, userID int64,
+	sessionID string, input *string, idemKey string) (*model.Task, error) {
 
 	if _, err := s.mustOwn(ctx, userID, sessionID); err != nil {
 		return nil, err
 	}
+
+	existing, err := s.repo.Task.GetByIdemKey(ctx, userID, idemKey)
+	switch {
+	case err == nil:
+		return replayTask(existing, sessionID, input)
+	case !errors.Is(err, model.ErrTaskNotFound):
+		return nil, err
+	}
+
 	// 归属校验之后再查配额:配额超限这条信息只该给会话真正的主人。
 	// 反过来的话,拿别人的 session_id 撞一下就能从"配额超限"和"会话不存在"
 	// 的差别里判断出这个 ID 是不是真的存在。
@@ -225,13 +212,44 @@ func (s *SessionService) CreateTaskWithSessionID(ctx context.Context, userID int
 	if err != nil {
 		return nil, err
 	}
-	task := &model.Task{TaskUID: taskUID, SessionID: sessionID, UserID: userID, Input: input}
+	key := idemKey
+	task := &model.Task{
+		TaskUID: taskUID, SessionID: sessionID, UserID: userID,
+		Input: input, IdempotencyKey: &key,
+	}
 	if err := s.repo.Task.Create(ctx, task); err != nil {
-		return nil, err
+		if !errors.Is(err, model.ErrTaskExists) {
+			return nil, err
+		}
+		// 撞了唯一索引:要么是并发同键(正常路径),要么是 task_uid 撞了(内部故障)。
+		// 回查一次区分:查得到 = 同键的赢家,按重放处理;查不到 = 原样把错误交出去。
+		existing, getErr := s.repo.Task.GetByIdemKey(ctx, userID, idemKey)
+		if getErr != nil {
+			return nil, getErr
+		}
+		return replayTask(existing, sessionID, input)
 	}
 
 	// Create 是单条写入,走到这里已经落库了,可以派发。
 	return s.dispatch(ctx, task), nil
+}
+
+// replayTask 校验一次重放和原任务是不是同一个请求,是就返回原任务。
+//
+// 比的是归一化之后的字符串(nil 当空串):handler 已经 TrimSpace 过,
+// 库里存的也是归一化后的值,两边口径一致才不会把同一个请求误判成冲突。
+func replayTask(existing *model.Task, sessionID string, input *string) (*model.Task, error) {
+	if existing.SessionID != sessionID || derefStr(existing.Input) != derefStr(input) {
+		return nil, model.ErrIdempotencyKeyReused
+	}
+	return existing, nil
+}
+
+func derefStr(p *string) string {
+	if p == nil {
+		return ""
+	}
+	return *p
 }
 
 // ListTasksWithSessionID 列出会话下的任务。

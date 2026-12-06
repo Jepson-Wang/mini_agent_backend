@@ -37,7 +37,7 @@ func clearEnv(t *testing.T) {
 		"RATELIMIT_EMAIL_LIMIT", "RATELIMIT_EMAIL_WINDOW",
 		"RATELIMIT_CHAT_GLOBAL_LIMIT", "RATELIMIT_CHAT_GLOBAL_WINDOW",
 		"RATELIMIT_CHAT_USER_LIMIT", "RATELIMIT_CHAT_USER_WINDOW",
-		"SSE_ENABLED", "SSE_POLL_INTERVAL", "SSE_HEARTBEAT",
+		"SSE_POLL_INTERVAL", "SSE_HEARTBEAT",
 		"SSE_MAX_CONN_PER_SESSION", "SSE_MAX_CONN_TOTAL", "SSE_REPLAY_LIMIT",
 		"TRUSTED_PROXIES",
 	} {
@@ -874,10 +874,7 @@ func TestLoad_BadTrustedProxyRejected(t *testing.T) {
 
 // ---- SSE ----
 
-// SSE 默认是开着的,阈值是那几个默认值。
-//
-// 默认关掉的话这个开关就成了「知道的人才会去打开」的摆设,
-// 而不知道的人正是最需要它的人。
+// SSE 的阈值是那几个默认值。
 func TestLoad_SSEDefaults(t *testing.T) {
 	clearEnv(t)
 	t.Setenv("JWT_SECRET", testSecret)
@@ -885,9 +882,6 @@ func TestLoad_SSEDefaults(t *testing.T) {
 	cfg, err := Load(writeYAML(t, minimalYAML))
 	if err != nil {
 		t.Fatalf("Load: %v", err)
-	}
-	if !cfg.SSE.Enabled {
-		t.Error("SSE 默认应当是开着的")
 	}
 	if cfg.SSE.PollInterval != time.Second {
 		t.Errorf("PollInterval = %v, 期望 1s", cfg.SSE.PollInterval)
@@ -913,7 +907,6 @@ func TestLoad_SSEFromYAML(t *testing.T) {
 
 	cfg, err := Load(writeYAML(t, minimalYAML+`
 sse:
-  enabled: false
   poll_interval: "3s"
   heartbeat: "45s"
   max_conn_per_session: 5
@@ -922,9 +915,6 @@ sse:
 `))
 	if err != nil {
 		t.Fatalf("Load: %v", err)
-	}
-	if cfg.SSE.Enabled {
-		t.Error("YAML 里的 enabled: false 应当生效")
 	}
 	if cfg.SSE.PollInterval != 3*time.Second {
 		t.Errorf("PollInterval = %v, 期望 3s", cfg.SSE.PollInterval)
@@ -945,7 +935,6 @@ sse:
 func TestLoad_SSEFromEnv(t *testing.T) {
 	clearEnv(t)
 	t.Setenv("JWT_SECRET", testSecret)
-	t.Setenv("SSE_ENABLED", "false")
 	t.Setenv("SSE_POLL_INTERVAL", "2s")
 	t.Setenv("SSE_HEARTBEAT", "30s")
 	t.Setenv("SSE_MAX_CONN_PER_SESSION", "4")
@@ -954,14 +943,10 @@ func TestLoad_SSEFromEnv(t *testing.T) {
 
 	cfg, err := Load(writeYAML(t, minimalYAML+`
 sse:
-  enabled: true
   poll_interval: "9s"
 `))
 	if err != nil {
 		t.Fatalf("Load: %v", err)
-	}
-	if cfg.SSE.Enabled {
-		t.Error("SSE_ENABLED=false 应当盖住 YAML")
 	}
 	if cfg.SSE.PollInterval != 2*time.Second {
 		t.Errorf("PollInterval = %v, 期望 2s", cfg.SSE.PollInterval)
@@ -983,8 +968,6 @@ sse:
 // 和限流那五层不一样:那里的 0 是「关掉这一层」,是个有意义的开关;
 // 这里的 0 全都是「坏掉的默认值」—— 限流为 0 不是「不限流」,
 // 而是「上限为零」;轮询为 0 是「永远不推」。
-//
-// 真正想关掉整个功能,用 sse.enabled=false。
 func TestLoad_SSENonPositiveValuesFallBackToDefaults(t *testing.T) {
 	clearEnv(t)
 	t.Setenv("JWT_SECRET", testSecret)
@@ -1018,16 +1001,20 @@ func TestLoad_SSENonPositiveValuesFallBackToDefaults(t *testing.T) {
 	}
 }
 
-// 开关拼错了要报错。
+// 旧配置里残留的 sse.enabled 必须让启动失败。
 //
-// 静默当成 false 的话,「以为开着其实没开」这种情况会一直没人发现。
-func TestLoad_BadSSEEnabledRejected(t *testing.T) {
+// ★ 这个开关被删了(建任务只剩 POST 流这一条路,不能被配置关掉)。
+// 配置是 yaml.Strict():静默忽略的话,运维以为关掉了 SSE 而实际关不掉,
+// 比启动失败更难查。
+func TestLoad_LegacySSEEnabledRejected(t *testing.T) {
 	clearEnv(t)
 	t.Setenv("JWT_SECRET", testSecret)
-	t.Setenv("SSE_ENABLED", "开启")
 
-	if _, err := Load(writeYAML(t, minimalYAML)); err == nil {
-		t.Fatal("SSE_ENABLED 不是布尔值应当报错")
+	if _, err := Load(writeYAML(t, minimalYAML+`
+sse:
+  enabled: true
+`)); err == nil {
+		t.Fatal("残留的 sse.enabled 应当让启动失败(Strict 解析)")
 	}
 }
 
@@ -1041,10 +1028,6 @@ func TestSSEWithDefaults(t *testing.T) {
 		got.MaxConnTotal != DefaultSSEMaxConnTotal ||
 		got.ReplayLimit != DefaultSSEReplayLimit {
 		t.Errorf("零值没有换回默认值: %+v", got)
-	}
-	// Enabled 是有意义的开关,不能替人做主。
-	if got.Enabled {
-		t.Error("Enabled 不该被 WithDefaults 改动")
 	}
 }
 
@@ -1062,9 +1045,6 @@ func TestLoad_ShippedConfigFile(t *testing.T) {
 	cfg, err := Load(filepath.Join("..", "..", "configs", "config.yaml"))
 	if err != nil {
 		t.Fatalf("仓库里的 configs/config.yaml 加载失败: %v", err)
-	}
-	if !cfg.SSE.Enabled {
-		t.Error("仓库里的配置应当开着 SSE")
 	}
 	if cfg.SSE.PollInterval != DefaultSSEPollInterval {
 		t.Errorf("仓库配置里的 poll_interval = %v, 代码默认值是 %v",

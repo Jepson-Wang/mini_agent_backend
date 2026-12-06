@@ -12,6 +12,7 @@ import (
 	"github.com/gin-gonic/gin"
 
 	"github.com/Jepson-Wang/mini_agent_backend/internal/config"
+	"github.com/Jepson-Wang/mini_agent_backend/internal/handler/dto"
 	"github.com/Jepson-Wang/mini_agent_backend/internal/middleware"
 	"github.com/Jepson-Wang/mini_agent_backend/internal/model"
 	"github.com/Jepson-Wang/mini_agent_backend/internal/pkg/response"
@@ -19,7 +20,8 @@ import (
 	"github.com/Jepson-Wang/mini_agent_backend/internal/pkg/trace"
 )
 
-// SSEStreamService 是 SSE handler 需要的能力。生产实现是 *service.TaskEventService。
+// SSEStreamService 是 SSE handler 读事件、读任务状态需要的能力。
+// 生产实现是 *service.TaskEventService。
 //
 // 定在 handler 包(使用方)而不是 service 包:handler 的测试塞个假的就能跑,
 // 不连库不签 JWT。同 handler.TaskService、handler.AuthService 的做法。
@@ -33,18 +35,37 @@ type SSEStreamService interface {
 	// handler 里出现 if sess.UserID != userID 就是层错了。
 	MustOwnSession(ctx context.Context, userID int64, sessionID string) error
 
-	// ListEvents 读该会话的增量事件(id > afterID),按 id 升序。
+	// ListTaskEvents 读该任务的增量事件(id > afterID),按 id 升序。
 	//
-	// **它不认用户身份**,调用方必须先调 MustOwnSession。
-	ListEvents(ctx context.Context, sessionID string, afterID int64, limit int) ([]model.TaskEvent, error)
+	// **它不认用户身份**,taskUID 必须来自 StartTask 刚返回的任务
+	// (那一步已经校验过归属)。
+	ListTaskEvents(ctx context.Context, taskUID string, afterID int64, limit int) ([]model.TaskEvent, error)
+
+	// GetTask 读任务当前状态,pump 靠它判断"到终态了没有"。同样不认用户身份。
+	GetTask(ctx context.Context, taskUID string) (*model.Task, error)
 }
 
-// SSEHandler 把任务事件以 SSE(Server-Sent Events)的形式推给浏览器。
+// TaskStarter 是"建任务并派发"的能力。生产实现是 *service.SessionService。
 //
-// 挂 GET /api/v1/sessions/:id/stream,订阅粒度是**会话**:
-// 一个会话里可能先后有多个任务,一个连接看全这个会话的任务流。
+// 单独一个接口而不是并进 SSEStreamService:前者是写(建任务、花配额、起 LLM 循环),
+// 后者是读。拆开后测试能分别替换 —— 比如"连接数满了 StartTask 不能被调用"
+// 这条不变量,只要给 TaskStarter 塞一个会记录调用的假实现就能验。
+type TaskStarter interface {
+	// StartTask 建任务并派发;幂等键相同的重放返回原任务(不再派发)。
+	// 归属校验、配额、键冲突(ErrIdempotencyKeyReused)都在 service 里。
+	StartTask(ctx context.Context, userID int64, sessionID string,
+		input *string, idemKey string) (*model.Task, error)
+}
+
+// SSEHandler 处理 POST /api/v1/sessions/:id/tasks:建任务,并把**这个任务**的
+// 执行过程以 SSE(Server-Sent Events)的形式直接作为响应推回去。
+//
+// 订阅粒度是**任务**:Hub 仍然按会话唤醒(sse.Hub / sse.Bus 不变),
+// 但这条连接读库时只读自己任务的事件 —— 它只是一个"按任务过滤"的订阅者。
+// 任务到终态后服务端写 end 帧并关闭流;客户端断开时任务继续在后台跑。
 type SSEHandler struct {
-	svc SSEStreamService
+	svc     SSEStreamService
+	starter TaskStarter
 
 	// hub 是本副本的订阅表。它只管本机的连接 ——
 	// 跨副本的唤醒走 sse.Bus(Redis Pub/Sub),而 bus 收到信号之后
@@ -63,11 +84,12 @@ type SSEHandler struct {
 //
 // cfg 里的非法值(<= 0)在这里就换回默认值(config.SSE.WithDefaults),
 // 免得"忘了填"和"填错了"变成同一个故障 —— 后者更难查。
-func NewSSEHandler(svc SSEStreamService, hub *sse.Hub, cfg config.SSE,
-	shutdown <-chan struct{}) *SSEHandler {
+func NewSSEHandler(svc SSEStreamService, starter TaskStarter, hub *sse.Hub,
+	cfg config.SSE, shutdown <-chan struct{}) *SSEHandler {
 
 	return &SSEHandler{
 		svc:      svc,
+		starter:  starter,
 		hub:      hub,
 		cfg:      cfg.WithDefaults(),
 		shutdown: shutdown,
@@ -97,7 +119,57 @@ type shutdownData struct {
 	Reason string `json:"reason"`
 }
 
-// Stream 处理 GET /api/v1/sessions/:id/stream。
+// idemKeyHeader 是幂等键的请求头名。也是校验失败时 fields 里的键。
+const idemKeyHeader = "Idempotency-Key"
+
+// maxIdemKeyLen 对齐 tasks.idempotency_key 的 varchar(64)。
+const maxIdemKeyLen = 64
+
+// parseIdemKey 取出并校验 Idempotency-Key 头:1–64 个可见 ASCII(0x21–0x7E)。
+//
+// 不允许空格和控制字符:键会进库、进日志,空白在两端的修剪行为不一致,
+// 同一个键被客户端和代理各"修"一遍就对不上了(同 config.checkWireSecret 的理由)。
+// 缺失和非法都回 40000,fields 里用头名当键,前端能直接定位到哪个头不对。
+func parseIdemKey(c *gin.Context) (string, bool) {
+	key := c.GetHeader(idemKeyHeader)
+	msg := ""
+	switch {
+	case key == "":
+		msg = "必填"
+	case len(key) > maxIdemKeyLen:
+		msg = "长度不能超过 64"
+	default:
+		for i := 0; i < len(key); i++ {
+			if key[i] < 0x21 || key[i] > 0x7E {
+				msg = "只能包含可见 ASCII 字符(不含空格)"
+				break
+			}
+		}
+	}
+	if msg != "" {
+		response.FailWithData(c, response.CodeInvalidParam, "参数校验失败",
+			gin.H{"fields": gin.H{idemKeyHeader: msg}})
+		return "", false
+	}
+	return key, true
+}
+
+// CreateTask 处理 POST /api/v1/sessions/:id/tasks。
+//
+// 请求:Idempotency-Key 头必填;Last-Event-ID 头可选;body 是 dto.CreateTaskReq。
+// 成功是 200 text/event-stream,帧依次是:
+//
+//  1. event: task  —— 没有 id 行,data 是任务(dto.TaskResp)
+//  2. 事件帧       —— id 行 = task_events.id,data 是 sseEventData
+//  3. event: end   —— 没有 id 行,data 是终态任务(dto.TaskResp),随后服务端关流
+//
+// task / end 帧不带 id 行:它们不是事件,不该推进客户端的续传游标。
+//
+// ## 断线重连
+//
+// 带**同一个** Idempotency-Key(和同样的 body)重新 POST,service 认出是重放,
+// 返回原任务而不是再建一个;带上 Last-Event-ID 就从断点续。
+// 客户端中途断开时任务不受影响,继续在后台跑。
 //
 // ## 两个阶段,边界很硬
 //
@@ -110,16 +182,28 @@ type shutdownData struct {
 //
 // 所以顺序是硬的:**先把所有可能失败的检查做完,再写 SSE 响应头。**
 //
+// ## 握手顺序(每一步的位置都有理由)
+//
+// ready → 会话 ID 格式 → 幂等键格式 → body 校验 → 归属校验 → 连接数上限
+// → StartTask → 续传游标 → 订阅 → 写响应头。
+//
+// 归属校验在连接数上限**之前**:别人的会话该是 404,不该因为"现在满了"
+// 回 503 —— 那等于告诉别人这个 session_id 真实存在。
+//
+// 连接数上限在 StartTask **之前**:★ StartTask 会建任务、花配额、起一整轮 LLM 循环,
+// 被拒的请求如果先建了任务,就留下一个没人看的孤儿任务。
+//
 // ## 可能的结果
 //
-//	40000  session_id 不是 26 位 ULID
+//	40000  session_id 不是 26 位 ULID / Idempotency-Key 缺失或非法 / body 校验失败
 //	40100  没带令牌 / 令牌无效(middleware.Auth 拦下,到不了这里)
 //	40400  会话不存在,**或者不是你的** —— 两种必须长得一模一样,
 //	       分开的话这个接口就成了 session_id 探测器
+//	40901  幂等键已用于另一个请求(会话或输入不同)
+//	42900  任务配额超限
 //	50302  实时连接数已达上限(每会话 / 单用户 / 全进程)
-//	50303  实时推送被关掉了(sse.enabled=false)
 //	50000  依赖没注入,或者别的一切
-func (h *SSEHandler) Stream(c *gin.Context) {
+func (h *SSEHandler) CreateTask(c *gin.Context) {
 	// ==================== 握手阶段 ====================
 	// 这里的任何失败都走统一 JSON 外壳:响应头还没写出去,
 	// 状态码和业务码都还能改。
@@ -132,10 +216,21 @@ func (h *SSEHandler) Stream(c *gin.Context) {
 		return
 	}
 
+	idemKey, ok := parseIdemKey(c)
+	if !ok {
+		return
+	}
+
+	var req dto.CreateTaskReq
+	if !bindJSON(c, &req) {
+		return
+	}
+
 	// 归属校验在 service 层(handler 里出现 if sess.UserID != userID 就是层错了)。
 	//
 	// 放在连接数上限**之前**:归属没过就该是 404,不该因为「这个会话现在满了」
 	// 回一个 503 —— 那等于告诉别人这个 session_id 真实存在。
+	// (StartTask 里还会再验一次归属,那是它自己的前置条件,这里的是 503 的前置条件。)
 	userID := middleware.MustUserID(c)
 	if err := h.svc.MustOwnSession(c.Request.Context(), userID, sessionID); err != nil {
 		response.FailFromError(c, err)
@@ -143,6 +238,8 @@ func (h *SSEHandler) Stream(c *gin.Context) {
 	}
 
 	// 连接数上限。三级:每会话、单用户、全进程。
+	//
+	// ★ 必须在 StartTask 之前:被拒的请求不能留下孤儿任务。
 	//
 	// 这是**软限制**:先查后订中间有缝,两个并发请求可能都通过,
 	// 于是超限一个。超限一个的后果只是多占一个 goroutine 和一点内存,
@@ -159,10 +256,18 @@ func (h *SSEHandler) Stream(c *gin.Context) {
 		return
 	}
 
+	// 建任务并派发(重放则只返回原任务)。
+	task, err := h.starter.StartTask(c.Request.Context(), userID, sessionID,
+		req.NormalizedInput(), idemKey)
+	if err != nil {
+		response.FailFromError(c, err)
+		return
+	}
+
 	// 续传游标。解析和校正都在写响应头之前做完:
 	// 校正要查一次库,而查库可能失败 —— 失败了还能回一个正经的 JSON 错误,
 	// 等响应头写出去了就只剩"流断在半路"了。
-	lastID, err := h.resolveLastID(c.Request.Context(), sessionID,
+	lastID, err := h.resolveLastID(c.Request.Context(), task.TaskUID,
 		parseLastEventID(c.GetHeader("Last-Event-ID")))
 	if err != nil {
 		response.FailFromError(c, err)
@@ -172,7 +277,12 @@ func (h *SSEHandler) Stream(c *gin.Context) {
 	// ==================== 流阶段 ====================
 	// 从这里开始响应头就写出去了。**不能再调 response.Fail / response.OK**。
 
-	// 注册订阅。defer 摘掉:客户端断开时必须摘干净,
+	// ★ 先订阅,再读库(下面的第一次 pump)。
+	// 反过来的话,"读完库"到"订阅上"之间写入的事件,它的唤醒信号没人接,
+	// 只能等兜底轮询(没配 Redis 时那是一个周期,配了也白白多等)。
+	// 先订阅则两种情况都被覆盖:订阅之前的事件靠读库补,订阅之后的靠信号。
+	//
+	// defer 摘掉:客户端断开时必须摘干净,
 	// 否则订阅者会一直留在表里 —— 连接数上限会误判,内存也还占着。
 	//
 	// userID 一起登记:单用户那个闸要靠它计数。
@@ -181,20 +291,27 @@ func (h *SSEHandler) Stream(c *gin.Context) {
 
 	h.writeHeaders(c)
 
-	// 连接刚建立时先补一次历史:
-	//   - 客户端带着 lastID 来 → 补上它错过的那一段;
-	//   - 客户端是新来的   → 补上「它连上之前就发生的事」,
-	//     否则前端会以为自己打开会话时任务还没开始。
-	//
-	// 单轮补发有上限(见 drain 的 max 参数):一个攒了几万条事件的会话,
-	// 一次重连就把整段历史一口气写出去,那是一次性的放大。
-	// 超出的部分不会丢 —— 游标推过去了,下一轮继续发。
-	if err := h.drain(c, sessionID, &lastID, h.cfg.MaxReplayPerDrain); err != nil {
+	// 第一帧:任务本身。客户端靠它拿到 task_uid(取消、查详情都要)。
+	if err := h.writeFrame(c, "task", dto.NewTaskResp(task)); err != nil {
 		h.abort(c, err)
 		return
 	}
 
-	h.loop(c, sessionID, sub, &lastID)
+	// 连接刚建立时先 pump 一次:
+	//   - 客户端带着 lastID 来 → 补上它错过的那一段;
+	//   - 客户端是新来的   → 补上「它连上之前就发生的事」(重放的任务可能早已跑完)。
+	//
+	// 重放一个已经到终态的任务时,这一次 pump 就会把剩下的事件补完、写 end 并返回。
+	done, err := h.pump(c, task.TaskUID, &lastID)
+	if err != nil {
+		h.abort(c, err)
+		return
+	}
+	if done {
+		return
+	}
+
+	h.loop(c, task.TaskUID, sub, &lastID)
 }
 
 // loop 是流的主循环。
@@ -207,6 +324,9 @@ func (h *SSEHandler) Stream(c *gin.Context) {
 //	hb.C        心跳,保活
 //	ctx.Done()  客户端断开
 //
+// 被唤醒(信号 / 轮询)时调 pump;pump 报告任务已到终态并写完 end 帧就返回,
+// 流随之关闭。
+//
 // **不用 gin 的 c.Stream**:它依赖 w.CloseNotify(),而
 // httptest.ResponseRecorder 根本不实现 http.CloseNotifier,
 // 那个类型断言会 panic —— 测试里根本没法用。HTTP/1.1 下 CloseNotify
@@ -215,7 +335,7 @@ func (h *SSEHandler) Stream(c *gin.Context) {
 // 改用 c.Request.Context().Done():Go 文档明确写了,对入站的 server 请求,
 // 「客户端连接关闭时 context 被取消」。HTTP/1.1 和 HTTP/2 都可靠,
 // 而且测试里可以自己 cancel。
-func (h *SSEHandler) loop(c *gin.Context, sessionID string, sub *sse.Subscriber, lastID *int64) {
+func (h *SSEHandler) loop(c *gin.Context, taskUID string, sub *sse.Subscriber, lastID *int64) {
 	ctx := c.Request.Context()
 
 	poll := time.NewTicker(h.cfg.PollInterval)
@@ -226,7 +346,7 @@ func (h *SSEHandler) loop(c *gin.Context, sessionID string, sub *sse.Subscriber,
 	for {
 		select {
 		case <-ctx.Done():
-			// 客户端断开。连接就此结束,defer 会把订阅摘掉。
+			// 客户端断开。连接就此结束,defer 会把订阅摘掉。任务继续在后台跑。
 			return
 		case <-h.shutdown:
 			// 服务端主动关停。发一帧 shutdown,让客户端能分清
@@ -246,17 +366,20 @@ func (h *SSEHandler) loop(c *gin.Context, sessionID string, sub *sse.Subscriber,
 			continue
 		}
 
-		// 被唤醒:去读库里的增量。
+		// 被唤醒:去读任务状态和库里的增量。
 		//
 		// **信号只说"有更新了",不带事件本身** —— 事件在库里,
 		// 收到信号之后是"去读 id > lastID 的那些",不是"拿这条事件"。
 		// 所以信号丢了不丢数据,只丢实时性。
 		//
-		// 单轮上限:live 这一轮同样有上限。一个攒了很多事件的会话,
-		// 一次唤醒就把整段历史写出去也是放大 —— 上限按住的正是这个突发量。
+		// 单轮上限(drain 的 max):一次唤醒就把整段历史写出去也是放大。
 		// 超出的部分下一轮继续(游标已经推过去了,不会丢)。
-		if err := h.drain(c, sessionID, lastID, h.cfg.MaxReplayPerDrain); err != nil {
+		done, err := h.pump(c, taskUID, lastID)
+		if err != nil {
 			h.abort(c, err)
+			return
+		}
+		if done {
 			return
 		}
 
@@ -274,10 +397,56 @@ func (h *SSEHandler) loop(c *gin.Context, sessionID string, sub *sse.Subscriber,
 	}
 }
 
-// drain 把库里 id > *lastID 的事件写成帧发出去,并推进游标。
+// pump 做一轮"读状态 → 推事件 → 必要时收尾"。返回 done=true 表示流已经写完 end 帧,
+// 调用方该返回(关闭连接)。
+//
+// ★ 顺序是**先 GetTask 读状态,再 drain 事件**,而不是反过来。
+//
+// 依据是 TaskEventHandler.OnEvent 的写入顺序:**先把事件落库,再改任务状态**。
+// 所以"我已经看到终态"意味着"终态之前的每一条事件都已经在库里了"——
+// 先读到终态、再读事件,能保证终态前写入的事件全部推出去,end 帧一定排在它们后面。
+// 反过来(先 drain、再读状态)有个窗口:drain 读完之后、读状态之前,
+// 最后几条事件和终态一起落了地,于是读到终态时那几条事件还没推 ——
+// 客户端会在缺了结尾事件(比如 finished)的情况下收到 end。
+//
+// ★ 为什么非得靠查状态结束流,而不是等 finished/error 事件:
+// 取消、OnStreamError(流重试用尽)、回收器、派发失败这几种终态**不会写事件**,
+// 只写任务状态。只盯事件的话,这些任务的流永远不会结束。
+//
+// end 帧的数据用刚才 GetTask 读到的那份:终态不再变,不需要再读一次。
+//
+// 只有 drain 报告"追平了"才能写 end:单轮上限(max)截断时库里还有没推完的事件,
+// 此时即使已经是终态也不能收尾,留给下一轮(轮询会唤醒)继续推。
+func (h *SSEHandler) pump(c *gin.Context, taskUID string, lastID *int64) (done bool, err error) {
+	task, err := h.svc.GetTask(c.Request.Context(), taskUID)
+	if err != nil {
+		return false, fmt.Errorf("读取任务 %s 的状态: %w", taskUID, err)
+	}
+	terminal := model.IsTerminal(task.Status)
+
+	caughtUp, err := h.drain(c, taskUID, lastID, h.cfg.MaxReplayPerDrain)
+	if err != nil {
+		return false, err
+	}
+	if !terminal || !caughtUp {
+		return false, nil
+	}
+
+	if err := h.writeFrame(c, "end", dto.NewTaskResp(task)); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// drain 把库里该任务 id > *lastID 的事件写成帧发出去,并推进游标。
 //
 // **一批没读满就接着读**:读满 limit 条说明后面可能还有,
 // 而 SSE 的语义是「从 lastID 之后的一条都不能漏」。
+//
+// ## 返回值 caughtUp
+//
+// true 表示"这一轮读到头了,库里已经没有更多事件"。pump 靠它决定能不能写 end 帧:
+// 单轮上限截断时返回 false —— 后面还有没推的事件,不能收尾。
 //
 // ## max 是「这一轮最多下发多少条」
 //
@@ -285,12 +454,12 @@ func (h *SSEHandler) loop(c *gin.Context, sessionID string, sub *sse.Subscriber,
 // 游标已经推进到最后一个发出去的事件,剩下的下一轮(兜底轮询或唤醒信号)继续发。
 //
 // 为什么要有它:一轮推送可能读好几批(读到读不满为止),而一个攒了几万条事件的
-// 会话,一次重连补发历史就会把整段历史一口气写出去 ——
+// 任务,一次重连补发历史就会把整段历史一口气写出去 ——
 // 那是一次性的放大(一次查库 + 一次巨量写),单次查询的上限(ReplayLimit)拦不住。
 //
-// 上限按住的是**单轮的突发量**,不是总量:总量仍然是「这个会话自己的历史」,
+// 上限按住的是**单轮的突发量**,不是总量:总量仍然是「这个任务自己的历史」,
 // 会被完整送达,只是分摊到几轮里。
-func (h *SSEHandler) drain(c *gin.Context, sessionID string, lastID *int64, max int) error {
+func (h *SSEHandler) drain(c *gin.Context, taskUID string, lastID *int64, max int) (caughtUp bool, err error) {
 	sent := 0
 	for {
 		// 上一轮已经发满了:剩下的等下一轮。
@@ -298,16 +467,16 @@ func (h *SSEHandler) drain(c *gin.Context, sessionID string, lastID *int64, max 
 		// 游标已经推进到最后一个发出去的事件,所以下一轮接着发就行,
 		// 不会重发,也不会丢。
 		if max > 0 && sent >= max {
-			return nil
+			return false, nil
 		}
 
 		before := *lastID
-		evs, err := h.svc.ListEvents(c.Request.Context(), sessionID, *lastID, h.cfg.ReplayLimit)
+		evs, err := h.svc.ListTaskEvents(c.Request.Context(), taskUID, *lastID, h.cfg.ReplayLimit)
 		if err != nil {
-			return fmt.Errorf("读取会话 %s 的事件: %w", sessionID, err)
+			return false, fmt.Errorf("读取任务 %s 的事件: %w", taskUID, err)
 		}
 		if len(evs) == 0 {
-			return nil
+			return true, nil
 		}
 
 		// 这一批最多发多少条。
@@ -324,7 +493,7 @@ func (h *SSEHandler) drain(c *gin.Context, sessionID string, lastID *int64, max 
 
 		for i := 0; i < n; i++ {
 			if err := h.writeEvent(c, &evs[i], lastID); err != nil {
-				return err
+				return false, err
 			}
 			sent++
 		}
@@ -339,20 +508,24 @@ func (h *SSEHandler) drain(c *gin.Context, sessionID string, lastID *int64, max 
 		if *lastID <= before {
 			// 游标没前进。仓库层的增量读坏了(或者返回了 id <= afterID 的行)。
 			// 停在这儿:继续转会变成一个查库的死循环。
+			//
+			// 按"追平了"返回:这是仓库层的 bug,不是还有事件没推。
+			// 返回 false 的话,终态任务的流会永远等一个推不动的游标,
+			// 每个轮询周期重复打一次这条 Warn;让它收尾,客户端还能靠任务详情拿结果。
 			slog.Warn("SSE 增量读没有推进游标,停止本轮推送",
 				"trace_id", trace.FromGin(c),
-				"session_id", sessionID,
+				"task_uid", taskUID,
 				"last_id", before)
-			return nil
+			return true, nil
 		}
 		if truncated {
 			// 撞上这一轮的上限了。剩下的下一轮继续 ——
 			// 游标已经推进了,所以不会重发,也不会丢。
-			return nil
+			return false, nil
 		}
 		if len(evs) < h.cfg.ReplayLimit {
 			// 没读满,后面没有了。
-			return nil
+			return true, nil
 		}
 	}
 }
@@ -426,6 +599,22 @@ func (h *SSEHandler) writeHeartbeat(c *gin.Context) error {
 	return nil
 }
 
+// writeFrame 写一帧**不带 id 行**的具名帧(task / end)并立即刷出。
+//
+// 不带 id 行:这两帧不是事件,不该推进客户端的续传游标 ——
+// 带了的话,客户端会把 Last-Event-ID 记成一个不属于 task_events 的值。
+func (h *SSEHandler) writeFrame(c *gin.Context, event string, data any) error {
+	frame, err := sse.Encode(sse.Frame{Event: event, Data: data})
+	if err != nil {
+		return err
+	}
+	if _, err := c.Writer.Write(frame); err != nil {
+		return err
+	}
+	c.Writer.Flush()
+	return nil
+}
+
 // writeShutdown 发一帧「服务端要关停」。
 //
 // 有了这一帧,客户端能分清「服务端主动收尾」和「连接莫名其妙断了」——
@@ -460,13 +649,10 @@ func (h *SSEHandler) abort(c *gin.Context, err error) {
 		"error", err)
 }
 
-// ready 挡住两种"没法正常服务"的情况,它们的对外表现不一样。
+// ready 挡住"路由注册了但依赖没注入"的接线错误 → 500。
 //
-// **依赖没注入 → 500**:"接口不存在(404)"和"接口没接好(500)"是两回事,
+// "接口不存在(404)"和"接口没接好(500)"是两回事,
 // 混在一起会让排查走错方向(同 handler.notWired)。
-//
-// **功能被关掉 → 503**:前端拿到 503 会退回轮询,
-// 而 404 会被当成"接口不存在" —— 那是误导,接口明明在,只是没开。
 func (h *SSEHandler) ready(c *gin.Context) bool {
 	// ★ 用 isNilDep 而不是 `h.svc == nil`。
 	//
@@ -475,7 +661,8 @@ func (h *SSEHandler) ready(c *gin.Context) bool {
 	// 接口本身不是 nil,`== nil` 判假,后面一调方法就在 nil 指针上炸。
 	// 被 Recovery 兜成 500 的话,看起来像服务故障,实际是接线 bug ——
 	// 排查方向一开始就走偏(同 middleware.Auth 对空声明的处理)。
-	if h == nil || isNilDep(h.svc) {
+	// TaskStarter 同理。
+	if h == nil || isNilDep(h.svc) || isNilDep(h.starter) {
 		notWired(c, "SSE 接口")
 		return false
 	}
@@ -483,13 +670,6 @@ func (h *SSEHandler) ready(c *gin.Context) bool {
 		// hub 没接上 → 连接数上限永远算成 0(等于没有上限),
 		// 而无限 SSE 连接正是这个接口最该防的那件事。
 		notWired(c, "SSE 接口")
-		return false
-	}
-	if !h.cfg.Enabled {
-		// 用自己的码(50303)而不是 50300「执行器暂时不可用」——
-		// 客户端按业务码做处置时必须能分开:这里该**改用轮询**,
-		// 而 50300 会让它以为该等执行器恢复,反复重试一条根本不存在的路。
-		response.FailFromError(c, model.ErrSSEDisabled)
 		return false
 	}
 	return true
@@ -518,41 +698,41 @@ func parseLastEventID(v string) int64 {
 //
 // ## 要解决的坑
 //
-// 库的 ID 是**全局**自增的,而 lastID 是客户端按**会话**记住的。
-// 客户端如果带着「别的会话的 lastID」来连(比如前后端各存了一份游标,
-// 或者它复用了同一条连接的游标),这个 lastID 可能比本会话的**所有**事件都大 ——
-// 于是本会话的事件会被**整个跳过**,用户看到的是一段空白的流。
+// 库的 ID 是**全局**自增的,而 lastID 是客户端按**任务**记住的。
+// 客户端如果带着「别的任务的 lastID」来连(比如前后端各存了一份游标,
+// 或者它复用了上一个任务的游标),这个 lastID 可能比本任务的**所有**事件都大 ——
+// 于是本任务的事件会被**整个跳过**,用户看到的是一段空白的流。
 //
-// ## 判据:游标必须落在本会话的一条事件上
+// ## 判据:游标必须落在本任务的一条事件上
 //
-// 客户端记的 lastID 永远是「它收到过的某一帧的 id」,而那一帧属于本会话。
-// 所以**本会话里一定存在一条 id == lastID 的事件**。
-// 反过来,如果本会话里找不到这个 id,那这个游标就是别的会话带来的,
-// 本会话的事件会被整个跳过 —— 只能归零,从头发。
+// 客户端记的 lastID 永远是「它收到过的某一帧的 id」,而那一帧属于本任务。
+// 所以**本任务里一定存在一条 id == lastID 的事件**。
+// 反过来,如果本任务里找不到这个 id,那这个游标就是别的任务带来的,
+// 本任务的事件会被整个跳过 —— 只能归零,从头发。
 //
-// 怎么在现有 API 上问这个问题:ListEvents 读的是「id > afterID」,
-// 所以查 afterID = lastID-1、limit = 1,拿回来的是「本会话里第一条
+// 怎么在现有 API 上问这个问题:ListTaskEvents 读的是「id > afterID」,
+// 所以查 afterID = lastID-1、limit = 1,拿回来的是「本任务里第一条
 // id >= lastID 的事件」。
 //
-//   - 拿不到 → 游标指在本会话**末尾之后** → 别的会话带来的 → 归零。
-//   - 拿到的 id > lastID → 游标指在本会话事件之间的**空隙**里 → 也是别的会话带来的 → 归零。
-//   - 拿到的 id == lastID → 游标落在本会话的一条事件上 → 保留。
+//   - 拿不到 → 游标指在本任务**末尾之后** → 别的任务带来的 → 归零。
+//   - 拿到的 id > lastID → 游标指在本任务事件之间的**空隙**里 → 也是别的任务带来的 → 归零。
+//   - 拿到的 id == lastID → 游标落在本任务的一条事件上 → 保留。
 //
 // ## 为什么不是「拿最早那条事件的 id 来比」
 //
-// 拿本会话最早那条事件(minID)比,只能发现「游标比本会话还早」,
+// 拿本任务最早那条事件(minID)比,只能发现「游标比本任务还早」,
 // 而那种情况**本来就不会漏发**:读「id > 游标」拿到的仍然是全部。
-// 真正会漏发的是「游标比本会话还晚」,minID 根本看不出来 ——
-// 本会话的事件是 5、6、7,游标是 100(minID=5 < 100),比出来"没问题",
+// 真正会漏发的是「游标比本任务还晚」,minID 根本看不出来 ——
+// 本任务的事件是 5、6、7,游标是 100(minID=5 < 100),比出来"没问题",
 // 但读「id > 100」一条都拿不到。
 //
 // ## 为什么不做得更精确
 //
-// 要完全精确就得问「这个会话里有没有 id <= lastID 的事件」,
-// 那要在 repository 里加方法(不在本轮的文件范围内)。
-// 上面这个判据用现有的 ListEvents 就够了,而且已经能堵住「漏发」这个真实后果。
+// 要完全精确就得问「这个任务里有没有 id <= lastID 的事件」,
+// 那要在 repository 里加方法。上面这个判据用现有的 ListTaskEvents 就够了,
+// 而且已经能堵住「漏发」这个真实后果。
 //
-// 剩下的边角情况(游标恰好等于本会话某条事件的 id,但那个 id 是巧合撞上的)
+// 剩下的边角情况(游标恰好等于本任务某条事件的 id,但那个 id 是巧合撞上的)
 // 后果是「少发一条历史事件」,不是安全洞 —— **多发比漏发安全**。
 //
 // ★ **前端不能按 id 去重。**
@@ -564,24 +744,24 @@ func parseLastEventID(v string) int64 {
 //
 // 所以前端的去重键必须是 **(task_uid, seq)**,不是 id。
 // 帧里的 data 同时带了 task_uid 和 seq,就是为了让前端能这么去重。
-func (h *SSEHandler) resolveLastID(ctx context.Context, sessionID string, lastID int64) (int64, error) {
+func (h *SSEHandler) resolveLastID(ctx context.Context, taskUID string, lastID int64) (int64, error) {
 	if lastID <= 0 {
 		return 0, nil
 	}
-	// 本会话里第一条 id >= lastID 的事件。
-	atOrAfter, err := h.svc.ListEvents(ctx, sessionID, lastID-1, 1)
+	// 本任务里第一条 id >= lastID 的事件。
+	atOrAfter, err := h.svc.ListTaskEvents(ctx, taskUID, lastID-1, 1)
 	if err != nil {
-		return 0, fmt.Errorf("校正会话 %s 的续传游标: %w", sessionID, err)
+		return 0, fmt.Errorf("校正任务 %s 的续传游标: %w", taskUID, err)
 	}
 	if len(atOrAfter) == 0 {
-		// 这个会话还没有 id >= lastID 的事件 → 游标指在末尾之后。
-		// 没配 Redis、或者这个会话一条事件都没有时也走这里,结果一样:归零。
+		// 这个任务还没有 id >= lastID 的事件 → 游标指在末尾之后。
+		// 任务一条事件都没有时也走这里,结果一样:归零。
 		return 0, nil
 	}
 	if atOrAfter[0].ID > lastID {
-		// 游标指在本会话事件之间的空隙里 → 它多半来自别的会话 → 归零,从头发。
+		// 游标指在本任务事件之间的空隙里 → 它多半来自别的任务 → 归零,从头发。
 		return 0, nil
 	}
-	// 游标落在本会话的一条事件上 → 合法,保留。
+	// 游标落在本任务的一条事件上 → 合法,保留。
 	return lastID, nil
 }

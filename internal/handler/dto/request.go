@@ -47,26 +47,25 @@ type LoginReq struct {
 	Password string `json:"password" binding:"required,bmax=72"`
 }
 
-// CreateSessionReq 创建会话。会话和它的首个任务是一起建的(一个事务)。
+// CreateSessionReq 创建会话。只建空会话,标题可空,等首轮对话出来再回填。
 //
-// 两个字段都可空:允许先开一个空会话,标题等首轮对话出来再回填。
-// input 为空(或只有空白)时只建会话、不建任务 —— 见 NormalizedInput。
+// Input 字段只为了**识别并拒绝**还在带首个任务的老客户端而保留:
+// 非空(去空白后)时 handler 回 40000,提示改用 POST /sessions/:id/tasks。
+// 没有它的话,json 会把未知字段静默丢掉,老客户端的首轮问题就悄悄没了。
 type CreateSessionReq struct {
 	// max=128 对齐 sessions.title 的 varchar(128)。
 	// Postgres 的 varchar(n) 也按字符算,和 validator 的 max 正好对得上。
 	Title *string `json:"title" binding:"omitempty,max=128"`
 
-	// tasks.input 是 text,数据库自己不设上限,所以必须在入口挡。
-	// 不挡的话一次请求就能往库里塞几 MB,而且它还会跟着任务详情原样发回去。
+	// 只为识别并拒绝老客户端而留(见上)。max 仍然保留:
+	// 拒绝之前 body 照样要被完整绑定,不挡的话几 MB 的 input 也会被读进内存。
 	Input *string `json:"input" binding:"omitempty,max=8000"`
 }
 
-// NormalizedInput 返回该建成首个任务的输入。全空白的串归成 nil,
-// 也就是"只开会话、不建任务"。
+// NormalizedInput 返回去空白后的 input。全空白的串归成 nil。
 //
-// 不这么做的话,{"input":"   "} 会建出一个任务并原样派发给 Agent,
-// 驱动一整轮 LLM 循环 —— 而它手里什么都没有,还白占一次配额。
-// 手法同 NormalizedTitle,但后果比"库里存了个空标题"重得多。
+// 只给 handler 判断"客户端是不是还在带首个任务"用:nil(没带、或只有空白)
+// 放行,非 nil 拒绝。空白串当成"没带"是为了不误伤发了 {"input":""} 的客户端。
 func (r CreateSessionReq) NormalizedInput() *string {
 	if r.Input == nil {
 		return nil
@@ -115,8 +114,8 @@ func (r UpdateSessionTitleReq) NormalizedTitle() *string {
 
 // CreateTaskReq 在已有会话下追加一个任务。
 //
-// 这里的 input 是 required,和 CreateSessionReq 不一样:
-// 建空会话说得通(等用户想好再说),建一个没有输入的任务说不通。
+// 建任务的 input 是 required:建一个没有输入的任务说不通。
+// (建会话不再带 input,见 CreateSessionReq。)
 //
 // required 和 notblank 都要写。只写 required 的话这条规矩是空的:
 // Input 是 *string,而 required 对指针只判 nil —— {"input":""} 会直接过,

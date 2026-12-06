@@ -88,13 +88,6 @@ func NewSessionResp(s *model.Session) *SessionResp {
 	}
 }
 
-// SessionWithTaskResp 是"建会话"的返回:会话和它的首个任务一起给。
-// 少一次往返 —— 客户端建完就要拿 task_uid 去轮询状态。
-type SessionWithTaskResp struct {
-	Session *SessionResp `json:"session"`
-	Task    *TaskResp    `json:"task"`
-}
-
 // ListResp 是所有分页列表的统一外形。
 //
 // 没有 total。offset 分页的 total 要多打一次 COUNT,而它对客户端的用处

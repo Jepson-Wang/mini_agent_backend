@@ -643,7 +643,7 @@ func (f *fakeEventStore) Append(_ context.Context, ev *model.TaskEvent) error {
 	return nil
 }
 
-func (f *fakeEventStore) ListSince(_ context.Context, sessionID string,
+func (f *fakeEventStore) ListTaskSince(_ context.Context, taskUID string,
 	afterID int64, limit int) ([]model.TaskEvent, error) {
 
 	if f.err != nil {
@@ -651,7 +651,7 @@ func (f *fakeEventStore) ListSince(_ context.Context, sessionID string,
 	}
 	var out []model.TaskEvent
 	for _, r := range f.rows {
-		if r.SessionID != sessionID || r.ID <= afterID {
+		if r.TaskUID != taskUID || r.ID <= afterID {
 			continue
 		}
 		out = append(out, r)
@@ -698,7 +698,7 @@ func (f *fakeNotifier) Publish(_ context.Context, sessionID string) {
 // 按**字符**截:按字节切会把汉字劈成两半,落库就是乱码。
 func TestTaskEventService_RecordEvent_TruncatesPayload(t *testing.T) {
 	store := &fakeEventStore{}
-	svc := NewTaskEventService(store, &fakeSessionLookup{}, nil)
+	svc := NewTaskEventService(store, &fakeSessionLookup{}, nil, nil)
 
 	// 用汉字:一个汉字 3 字节,按字节切和按字符切的结果差三倍。
 	long := strings.Repeat("错", maxEventPayload+500)
@@ -728,7 +728,7 @@ func TestTaskEventService_RecordEvent_TruncatesPayload(t *testing.T) {
 // 两套解析逻辑迟早会漂(而且去掉首尾空白等于悄悄改了内容)。
 func TestTaskEventService_RecordEvent_KeepsPayloadVerbatim(t *testing.T) {
 	store := &fakeEventStore{}
-	svc := NewTaskEventService(store, &fakeSessionLookup{}, nil)
+	svc := NewTaskEventService(store, &fakeSessionLookup{}, nil, nil)
 
 	payload := `{"final_response":"北京今天多云。","completed":true}`
 	if err := svc.RecordEvent(context.Background(), TaskEventRecord{
@@ -745,7 +745,7 @@ func TestTaskEventService_RecordEvent_KeepsPayloadVerbatim(t *testing.T) {
 func TestTaskEventService_RecordEvent_NotifiesSubscriber(t *testing.T) {
 	store := &fakeEventStore{}
 	n := &fakeNotifier{}
-	svc := NewTaskEventService(store, &fakeSessionLookup{}, n)
+	svc := NewTaskEventService(store, &fakeSessionLookup{}, nil, n)
 
 	if err := svc.RecordEvent(context.Background(), TaskEventRecord{
 		TaskUID: evUID, SessionID: evSessionID, Seq: 1, Type: "thinking", Payload: "在想",
@@ -762,7 +762,7 @@ func TestTaskEventService_RecordEvent_NotifiesSubscriber(t *testing.T) {
 func TestTaskEventService_RecordEvent_NotifyPanicIsSwallowed(t *testing.T) {
 	store := &fakeEventStore{}
 	n := &fakeNotifier{panicWith: "通知实现炸了"}
-	svc := NewTaskEventService(store, &fakeSessionLookup{}, n)
+	svc := NewTaskEventService(store, &fakeSessionLookup{}, nil, n)
 
 	err := svc.RecordEvent(context.Background(), TaskEventRecord{
 		TaskUID: evUID, SessionID: evSessionID, Seq: 1, Type: "thinking",
@@ -782,7 +782,7 @@ func TestTaskEventService_RecordEvent_NotifyPanicIsSwallowed(t *testing.T) {
 // 而报错会留下一条 Warn,一眼就能看出是哪条链没接上。
 func TestTaskEventService_RecordEvent_WithoutSessionIDIsRejected(t *testing.T) {
 	store := &fakeEventStore{}
-	svc := NewTaskEventService(store, &fakeSessionLookup{}, nil)
+	svc := NewTaskEventService(store, &fakeSessionLookup{}, nil, nil)
 
 	err := svc.RecordEvent(context.Background(), TaskEventRecord{
 		TaskUID: evUID, Seq: 1, Type: "thinking",
@@ -798,7 +798,7 @@ func TestTaskEventService_RecordEvent_WithoutSessionIDIsRejected(t *testing.T) {
 // 写库失败要交出去:调用方据此判断"这条事件没记上"。
 func TestTaskEventService_RecordEvent_WriteFailureIsReported(t *testing.T) {
 	store := &fakeEventStore{err: errors.New("库炸了")}
-	svc := NewTaskEventService(store, &fakeSessionLookup{}, nil)
+	svc := NewTaskEventService(store, &fakeSessionLookup{}, nil, nil)
 
 	err := svc.RecordEvent(context.Background(), TaskEventRecord{
 		TaskUID: evUID, SessionID: evSessionID, Seq: 1, Type: "thinking",
@@ -816,7 +816,7 @@ func TestTaskEventService_MustOwnSession_OtherUsersSessionLooksMissing(t *testin
 	sessions := &fakeSessionLookup{sessions: map[string]*model.Session{
 		evSessionID: {SessionID: evSessionID, UserID: 42},
 	}}
-	svc := NewTaskEventService(&fakeEventStore{}, sessions, nil)
+	svc := NewTaskEventService(&fakeEventStore{}, sessions, nil, nil)
 
 	err := svc.MustOwnSession(context.Background(), 7, evSessionID)
 	if !errors.Is(err, model.ErrSessionNotFound) {
@@ -829,7 +829,7 @@ func TestTaskEventService_MustOwnSession_OwnSessionPasses(t *testing.T) {
 	sessions := &fakeSessionLookup{sessions: map[string]*model.Session{
 		evSessionID: {SessionID: evSessionID, UserID: 42},
 	}}
-	svc := NewTaskEventService(&fakeEventStore{}, sessions, nil)
+	svc := NewTaskEventService(&fakeEventStore{}, sessions, nil, nil)
 
 	if err := svc.MustOwnSession(context.Background(), 42, evSessionID); err != nil {
 		t.Errorf("自己的会话不该被拒: %v", err)
@@ -844,7 +844,7 @@ func TestTaskEventService_MustOwnSession_RejectsBadInput(t *testing.T) {
 	sessions := &fakeSessionLookup{sessions: map[string]*model.Session{
 		evSessionID: {SessionID: evSessionID, UserID: 42},
 	}}
-	svc := NewTaskEventService(&fakeEventStore{}, sessions, nil)
+	svc := NewTaskEventService(&fakeEventStore{}, sessions, nil, nil)
 
 	for _, tc := range []struct {
 		name      string
@@ -865,10 +865,10 @@ func TestTaskEventService_MustOwnSession_RejectsBadInput(t *testing.T) {
 	}
 }
 
-// 增量读:只给 afterID 之后的,按 id 升序。
-func TestTaskEventService_ListEvents_ReturnsIncremental(t *testing.T) {
+// 增量读:只给 afterID 之后的,按 id 升序,而且只给这个任务的。
+func TestTaskEventService_ListTaskEvents_ReturnsIncremental(t *testing.T) {
 	store := &fakeEventStore{}
-	svc := NewTaskEventService(store, &fakeSessionLookup{}, nil)
+	svc := NewTaskEventService(store, &fakeSessionLookup{}, nil, nil)
 	ctx := context.Background()
 
 	for i := 1; i <= 3; i++ {
@@ -879,9 +879,16 @@ func TestTaskEventService_ListEvents_ReturnsIncremental(t *testing.T) {
 		}
 	}
 
-	evs, err := svc.ListEvents(ctx, evSessionID, 1, 10)
+	// 同一个会话里的另一个任务,不许串进来。
+	if err := svc.RecordEvent(ctx, TaskEventRecord{
+		TaskUID: "01J8ZQXK7P0000000000000099", SessionID: evSessionID, Seq: 1, Type: "thinking",
+	}); err != nil {
+		t.Fatalf("RecordEvent(另一个任务): %v", err)
+	}
+
+	evs, err := svc.ListTaskEvents(ctx, evUID, 1, 10)
 	if err != nil {
-		t.Fatalf("ListEvents: %v", err)
+		t.Fatalf("ListTaskEvents: %v", err)
 	}
 	if len(evs) != 2 {
 		t.Fatalf("拿到 %d 条,期望 2 条(afterID=1 之后的两条)", len(evs))
@@ -891,12 +898,49 @@ func TestTaskEventService_ListEvents_ReturnsIncremental(t *testing.T) {
 	}
 }
 
+// fakeTaskLookup 是 taskLookup 的内存实现。
+type fakeTaskLookup struct {
+	tasks map[string]*model.Task
+	err   error
+}
+
+func (f *fakeTaskLookup) GetByUID(_ context.Context, taskUID string) (*model.Task, error) {
+	if f.err != nil {
+		return nil, f.err
+	}
+	t, ok := f.tasks[taskUID]
+	if !ok {
+		return nil, model.ErrTaskNotFound
+	}
+	return t, nil
+}
+
+// GetTask 原样交出仓库层的任务和错误(ErrTaskNotFound 不被改写)。
+func TestTaskEventService_GetTask(t *testing.T) {
+	tasks := &fakeTaskLookup{tasks: map[string]*model.Task{
+		evUID: {TaskUID: evUID, Status: model.TaskRunning},
+	}}
+	svc := NewTaskEventService(&fakeEventStore{}, &fakeSessionLookup{}, tasks, nil)
+	ctx := context.Background()
+
+	got, err := svc.GetTask(ctx, evUID)
+	if err != nil {
+		t.Fatalf("GetTask: %v", err)
+	}
+	if got.Status != model.TaskRunning {
+		t.Errorf("Status = %q, 期望 %q", got.Status, model.TaskRunning)
+	}
+	if _, err := svc.GetTask(ctx, "01J8ZQXK7P0000000000000099"); !errors.Is(err, model.ErrTaskNotFound) {
+		t.Errorf("不存在的任务: 期望 ErrTaskNotFound, 实际 %v", err)
+	}
+}
+
 // 依赖没接上时返回错误,不许 panic。
 //
 // "接口存在但没接好"必须和"接口不存在"分开:500 说接线坏了,
 // 404 说路由没了,混在一起排查会走错方向。
 func TestTaskEventService_NilDependenciesFailClosed(t *testing.T) {
-	svc := NewTaskEventService(nil, nil, nil)
+	svc := NewTaskEventService(nil, nil, nil, nil)
 	ctx := context.Background()
 
 	if err := svc.RecordEvent(ctx, TaskEventRecord{
@@ -904,8 +948,11 @@ func TestTaskEventService_NilDependenciesFailClosed(t *testing.T) {
 	}); err == nil {
 		t.Error("事件表没接上却返回成功")
 	}
-	if _, err := svc.ListEvents(ctx, evSessionID, 0, 10); err == nil {
+	if _, err := svc.ListTaskEvents(ctx, evUID, 0, 10); err == nil {
 		t.Error("事件表没接上却读出了东西")
+	}
+	if _, err := svc.GetTask(ctx, evUID); err == nil {
+		t.Error("任务仓库没接上却读出了任务")
 	}
 	if err := svc.MustOwnSession(ctx, 1, evSessionID); err == nil {
 		t.Error("会话仓库没接上却校验通过")
@@ -929,7 +976,7 @@ func TestTaskEventHandler_EndToEnd_RecordsEvents(t *testing.T) {
 	_, sess, task := seed(t, r)
 
 	notifier := &fakeNotifier{}
-	svc := NewTaskEventService(r.TaskEvent, r.Session, notifier)
+	svc := NewTaskEventService(r.TaskEvent, r.Session, r.Task, notifier)
 	w := newFakeStatusWriter()
 	h := NewTaskEventHandler(w, svc)
 
@@ -945,7 +992,7 @@ func TestTaskEventHandler_EndToEnd_RecordsEvents(t *testing.T) {
 		}
 	}
 
-	rows, err := r.TaskEvent.ListSince(ctx, sess.SessionID, 0, 10)
+	rows, err := r.TaskEvent.ListTaskSince(ctx, task.TaskUID, 0, 10)
 	if err != nil {
 		t.Fatalf("读事件: %v", err)
 	}

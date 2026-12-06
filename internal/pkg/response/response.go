@@ -107,6 +107,10 @@ var errRules = []errRule{
 	// 对刷量的人是有用信息。真实数字在服务端日志里(TaskQuota.Check 的错误里带着)。
 	{model.ErrTaskQuotaExceeded, CodeQuotaExceeded, "任务创建过于频繁,请稍后再试"},
 
+	// 幂等键已经绑定了另一个请求。用 409 而不是 400:请求本身格式没毛病,
+	// 是键和已有记录冲突;客户端该换一个新键,重试同一个键永远是这个结果。
+	{model.ErrIdempotencyKeyReused, CodeIdempotencyConflict, "这个幂等键已用于另一个请求"},
+
 	// 回调带来的状态不认识。这条基本只会在内部回调接口上出现,
 	// binding 的 oneof 已经挡过一层了。
 	{model.ErrTaskStatusInvalid, CodeInvalidParam, "任务状态不合法"},
@@ -131,13 +135,11 @@ var errRules = []errRule{
 	// 并发满时最不该做的事);(b) 前端能区分「并发满了」和「Agent 挂了」。
 	{model.ErrAgentBusy, CodeAgentBusy, "执行器并发任务数已达上限,请稍后重试"},
 
-	// 实时推送(SSE)这两条。
+	// 实时推送(SSE)连接数满。
 	//
-	// 50302 和 50303 都是**本服务自己**的容量/开关,不是执行器的问题 ——
-	// 客户端按业务码做处置时必须能分开:50302 该退避重试(等有连接被关掉),
-	// 50303 该改用轮询(重试多少次都没用)。
+	// 50302 是**本服务自己**的容量,不是执行器的问题 ——
+	// 客户端按业务码做处置时必须能和 50300 分开:该退避重试(等有连接被关掉)。
 	{model.ErrSSEOverloaded, CodeSSEOverloaded, "实时连接数已达上限,请稍后重试"},
-	{model.ErrSSEDisabled, CodeSSEDisabled, "实时推送未启用,请改用轮询获取进度"},
 
 	// model.ErrSessionExists / ErrTaskExists 故意不登记:
 	// 它们意味着 ULID 撞了,属于内部故障,不该让客户端看见细节。

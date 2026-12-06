@@ -157,7 +157,7 @@ HTTP 回调那条路由 `dto.TaskCallbackReq.Output` 的 `max` 挡着,两条汇�
 
 三个约定:
 
-- **只在建任务时查**(`CreateWithFirstTask` / `CreateTaskWithSessionID`),取消和查询不查 —— 花钱的是建。
+- **只在建任务时查**(`SessionService.StartTask`),取消和查询不查 —— 花钱的是建。**幂等键重放不查**:断线重连只是续上同一个任务的流,没有建。
 - **归属校验之后再查配额**。反过来的话,拿别人的 `session_id` 撞一下,就能从"配额超限"和"会话不存在"的差别里判断出这个 ID 真实存在。
 - **数不出来(库报错)就放行**。配额是软限制,而这条路径上的库故障会让紧接着的 `INSERT` 自己失败;在这儿拦下来只会把"建任务失败"变成一个指向错误方向的"配额超限"。
 
@@ -262,6 +262,8 @@ Agent 侧的并发护栏（同时能跑的任务数满了就用 `RESOURCE_EXHAUS
   不是 10/s，这是刻意换的。
 - **只在「建」的路由上挂 chat 限流**（`POST /sessions`、`POST /sessions/:id/tasks`），
   GET 和 cancel 不挂 —— 同 `TaskQuota`「花钱的是建」。
+  已知限制：**断线重连的 POST 也计入 ChatRateLimit**（它和首次 POST 是同一条路由），
+  所以频繁掉线的客户端会更快撞上 `rl:{chat}:user` 那个桶。
 
 ### 为什么必须是 Lua
 
@@ -376,13 +378,93 @@ IP 桶永远打不满。`NewRouter` 里 `SetTrustedProxies(d.TrustedProxies)`，
 
 ## 实时推送（SSE）
 
-`GET /api/v1/sessions/:id/stream` 把任务的执行过程（思考文本、调了什么工具、工具返回了什么）
-实时推给浏览器。**粒度是会话**：一个连接看全这个会话的任务流。
+**`POST /api/v1/sessions/:id/tasks` 建任务，并直接把这个任务的执行过程（思考文本、调了什么工具、
+工具返回了什么）作为 SSE 流返回**，任务到终态后服务端关流。**粒度是任务**：一个连接只看一个任务。
+（以前的会话级 `GET /sessions/:id/stream` 已经删除；建会话 `POST /sessions` 现在只建空会话，
+`input` 非空回 40000「建会话不再附带首个任务，请改用 POST /sessions/:id/tasks」。）
+
+不变的部分：Agent、gRPC、`agentclient`、`TaskEventHandler`、`RecordEvent`（先落库再 PUBLISH）、
+`sse.Bus`、`sse.Hub`（仍按会话唤醒）、兜底轮询、`drain` 的分批与单轮上限、心跳、shutdown 帧。
+POST 流只是 Hub 上一个「按任务过滤」的订阅者。
+
+### 协议
+
+请求：
+
+```
+POST /api/v1/sessions/:id/tasks
+Idempotency-Key: 1–64 个可见 ASCII（0x21–0x7E），必填；缺失或非法 → 40000，fields 里键名是 "Idempotency-Key"
+Last-Event-ID:   可选，断线续传的游标
+{"input": "..."}     沿用 dto.CreateTaskReq 的校验（required + notblank + max=8000）
+```
+
+握手阶段失败照旧走统一 JSON 外壳。成功是 `200 text/event-stream`，帧依次是：
+
+1. `event: task` —— **没有 id 行**，data 是 `dto.TaskResp`；
+2. 事件帧 —— id 行 = `task_events.id`，data 是 `sseEventData`（带 `task_uid` 和 `seq`）；
+3. 终态时 `event: end` —— **没有 id 行**，data 是终态任务的 `dto.TaskResp`，随后服务端关流。
+
+`task` / `end` 不带 id 行：它们不是事件，不该推进客户端的续传游标。客户端中途断开时 handler 直接返回，
+**任务继续在后台跑**（没有任何取消动作）。
+
+### 幂等键：断线重连不会重复建任务
+
+`tasks` 上有唯一索引 `uk_tasks_user_idem (user_id, idempotency_key)`（键的作用域是**用户**，不是会话）。
+`SessionService.StartTask` 的顺序是硬的：
+
+1. `mustOwn` —— 归属最先，别人的会话在这里就是 404；
+2. `GetByIdemKey` **查到** → 重放：`SessionID` 和 `Input`（归一化后）必须一致，否则 `ErrIdempotencyKeyReused`
+   （40901 / HTTP 409）；一致就直接返回原任务，**不查配额、不再派发**；
+3. 查不到 → `quota.Check` → 生成 task_uid → `Create`（带键）→ `dispatch`；
+4. `Create` 撞唯一索引（并发同键）拿到 `ErrTaskExists` → **再 `GetByIdemKey` 回查一次**，按第 2 步处理。
+
+★ 并发同键靠**唯一索引仲裁**，不靠先查后写（两个请求可能同时查不到）。重放必须比对内容：
+只认键不比内容的话，拿同一个键发了另一个问题，会悄悄拿到上一个问题的流。
+`user_id` 上同时挂了原来的普通索引和这个唯一索引（`TestTask_UserIDHasBothIndexes` 盯着 AutoMigrate 真的都建了）；
+老数据的键是 NULL，PG 唯一索引允许多个 NULL，不用回填。
+
+**握手顺序是硬的**：`ready → 会话 ID 格式 → 幂等键格式 → body 校验 → MustOwnSession → 三级连接数上限 → StartTask
+→ 续传游标校正 → Subscribe → 写响应头 → task 帧 → 第一次 pump → loop`。
+
+- **归属校验（404）必须先于连接数上限（503）**，否则成了 session_id 探测器。
+- ★ **连接数上限必须在 `StartTask` 之前**：被拒的请求不能留下孤儿任务（已经建了、花了配额、起了 LLM 循环，
+  却没有人在看，用户还会重发）。`TestSSE_*ConnectionLimit_NoOrphanTask` 盯着这条。
+- **先订阅、再读库**：反过来的话「读完库」到「订阅上」之间的事件没有唤醒信号，只能等兜底轮询。
+
+### `pump`：先读状态，再推事件，终态才收尾
+
+每次唤醒（信号 / 兜底轮询）和建连时调一次 `pump`：**先 `GetTask` 读状态，再 `drain` 本任务的事件；
+刚才读到的是终态（`model.IsTerminal`）且 drain 追平了，就写 `end` 帧并返回。**
+
+★ **顺序依据**：`TaskEventHandler.OnEvent` 是**先记事件、再改状态**。所以「我已经看到终态」意味着
+「终态之前的每一条事件都已经在库里」—— 先看到终态、再读事件，才能保证它们全部在 `end` 之前推出去。
+反过来（先 drain 再读状态）会在两次读之间漏掉最后几条事件（往往正是 `finished`）。
+`TestSSE_EventsBeforeTerminalAreAllPushedBeforeEnd` 精确卡在两次读之间验这件事。
+
+★ **为什么靠查状态而不是等 `finished`/`error` 事件**：取消、`OnStreamError`（重试用尽）、回收器、派发失败
+这几种终态**不会写事件**，只写任务状态。`TestSSE_TerminalWithoutEventsStillEnds`。
+
+★ **`drain` 返回 `caughtUp`**：单轮上限（`SSE_MAX_REPLAY_PER_DRAIN`）截断时库里还有没推的事件，
+此时即使已是终态也**不能**写 `end`，留给下一轮。`TestSSE_TerminalWithTruncatedDrainDoesNotEndEarly`。
+（游标不前进的仓库层故障按「追平」处理并打 Warn，免得终态任务的流永远挂着。）
+
+`end` 帧的数据用同一次 `GetTask` 读到的那份：终态不再变。
+
+### 已知限制
+
+- **重连的 POST 仍计入 `ChatRateLimit`**（和首次 POST 同一条路由，限流在 handler 之前，分不出是不是重放）。
+- **服务端察觉旧连接断开前重连，可能撞上每会话连接数上限**：旧连接要等下一次写（最长一个心跳周期）才会发现
+  客户端已经走了，这段时间里它还占着名额，新连接会收到 50302。客户端应退避重试。
+- **幂等键永久有效，没有过期清理**：键随任务行存在，任务行不删键就不释放。同一个用户不能复用旧键发新请求（会 409）。
+- `SSE_ENABLED` / `sse.enabled` / `ErrSSEDisabled` / `50303` **已删除**：建任务只剩这一条路，不能被开关关掉。
+  配置是 `yaml.Strict()`，旧配置里残留的 `enabled` 会让启动报错 —— 这是故意的，静默忽略的话运维会以为关掉了而实际关不掉
+  （`TestLoad_LegacySSEEnabledRejected`）。
 
 ### 地基：事件落库 = 权威，Pub/Sub 只做唤醒信号
 
 事件先写进 `task_events`，Redis Pub/Sub 只发一句「这个会话有更新了」。
-收到信号之后去读库里 `id > 游标` 的那几条，**不是「拿这条事件」**。
+收到信号之后去读库里该任务 `id > 游标` 的那几条（`ListTaskSince`，走 `idx_task_events_task_id (task_uid, id)`），
+**不是「拿这条事件」**。
 
 所以信号丢了不丢数据，只丢实时性（还有兜底轮询）。没配 Redis 时退化成每
 `SSE_POLL_INTERVAL` 查一次库 —— **功能不会消失**，只是延迟变成一个轮询周期。
@@ -390,11 +472,11 @@ IP 桶永远打不满。`NewRouter` 里 `SetTrustedProxies(d.TrustedProxies)`，
 
 三条不能改的：
 
-- **事件表不存 `user_id`。** 归属靠 `session_id → sessions.user_id` 推。
+- **事件表不存 `user_id`。** 归属靠 `session_id → sessions.user_id` 推，开流前由 `MustOwnSession` 验过。
   少存一列就少一处可能填错的地方。
-- **续传游标必须落在本会话一条事件的 id 上。** 判据是「查 `afterID=lastID-1, limit=1`，
-  拿回来的 id 必须 == lastID」。不能拿「本会话最早的 id」比 —— 真正会漏发的是
-  「游标比本会话还晚」（事件 5、6、7 / 游标 100 时 minID=5 < 100 比出来「没问题」，
+- **续传游标必须落在本任务一条事件的 id 上。** 判据是「查 `afterID=lastID-1, limit=1`，
+  拿回来的 id 必须 == lastID」。不能拿「本任务最早的 id」比 —— 真正会漏发的是
+  「游标比本任务还晚」（事件 5、6、7 / 游标 100 时 minID=5 < 100 比出来「没问题」，
   但读 `id > 100` 一条都拿不到）。`TestSSE_ForeignLastIDRestartsFromBeginning` 和
   `TestSSE_ForeignLastIDInGapRestartsFromBeginning` 盯的是这两条分支。
 - **归属校验排在连接数上限之前。** 反过来的话，别人的会话在「满了」时回 503 而不是 404，
@@ -471,9 +553,9 @@ TCP 服务端盯着它。
 - **前端的去重键是 `(task_uid, seq)`，不是 id。** id 是库的全局自增序号，和「哪一条逻辑事件」
   不是一回事：任务流重发时 Agent 从 `seq=1` 重新数，同一条逻辑事件会以**不同的 id**
   再写一行、再推一帧。帧里的 data 同时带 `task_uid` 和 `seq` 就是为了这个。
-- **`sse.enabled=false` 回 `50303`，不是 `50300`。** 50300 是「执行器暂时不可用」，
-  前端会以为该等执行器恢复而反复重试一条根本不存在的路。50303 文案直说「请改用轮询」。
-  `50302` 是连接数超限。**这两个码是同步返回的**（SSE 握手阶段就被挡），前端真的会收到。
+- **`50302` 是连接数超限**，不是 `50300`（「执行器暂时不可用」）：前者该退避重试等有连接被关掉，
+  后者该等执行器恢复。它是同步返回的（握手阶段就被挡），前端真的会收到。
+  `40901` 是幂等键已用于另一个请求（会话或输入不同）：该换一个新键，重试同一个键永远是 409。
 - **握手阶段失败走统一 JSON 外壳，流阶段绝不再调 `response.Fail/OK`。** 响应头已发出，
   改不了状态码，混 JSON 会带歪浏览器的解析器。
 - **不用 `c.Stream`。** 它依赖 `w.CloseNotify()`，而 `httptest.ResponseRecorder`
@@ -518,12 +600,12 @@ pending ──► running ──┐
 | POST | `/api/v1/auth/register` | 无 |
 | POST | `/api/v1/auth/login` | 无 |
 | POST | `/api/v1/auth/logout` | `middleware.Auth`（用户 JWT） |
-| POST | `/api/v1/sessions` | `middleware.Auth`（用户 JWT） |
+| POST | `/api/v1/sessions` | `middleware.Auth`（用户 JWT）；只建空会话 |
 | GET | `/api/v1/sessions` | 同上 |
 | GET | `/api/v1/sessions/:id` | 同上 |
 | PATCH | `/api/v1/sessions/:id` | 同上 |
 | DELETE | `/api/v1/sessions/:id` | 同上 |
-| POST | `/api/v1/sessions/:id/tasks` | 同上 |
+| POST | `/api/v1/sessions/:id/tasks` | 同上；**建任务并返回该任务的 SSE 流**，必填 `Idempotency-Key` 头 |
 | GET | `/api/v1/sessions/:id/tasks` | 同上 |
 | GET | `/api/v1/tasks/:uid` | 同上 |
 | POST | `/api/v1/tasks/:uid/cancel` | 同上 |
@@ -540,7 +622,7 @@ pending ──► running ──┐
 
 **`required` 对 `*string` 只判 nil，不判空串。** validator 的 `hasValue` 撞上指针字段是直接 `return true` 的，所以 `{"input":""}` 能大摇大摆过掉 `required`。`CreateTaskReq.Input` 因此还挂了一个自定义的 `notblank`（`internal/pkg/validate`），把空串和纯空白一起挡在 40000。漏了的话会建出一个 input 为空的任务、原样派给 Agent，驱动一整轮什么都没有的 LLM 循环，还白占一次配额。
 
-`CreateSessionReq.Input` 走的是另一条路：**它可空是刻意的**（先开一个空会话，首轮输入等想好了再发），所以空白输入在 handler 由 `NormalizedInput` 归一成 nil，`CreateWithFirstTask` 那一趟只建会话、不建任务、不派发 —— 不是回 400。把它改成必填之前先想清楚：这是接口契约，不是漏校验。两侧的差别由 `TestCreateTask_RequiresInput` 和 `TestCreateSession_BlankInputCreatesNoTask` 锁着。
+`CreateSessionReq.Input` 只为**识别并拒绝**老客户端而保留：建会话只建空会话，`input` 去空白后非空回 40000「建会话不再附带首个任务，请改用 POST /sessions/:id/tasks」（悄悄忽略的话，老客户端的首轮问题会被静默吞掉）；空串/纯空白当成没带，照常 200。两侧的差别由 `TestCreateSession_RejectsInput`、`TestCreateSession_BlankInputIsIgnored` 和 `TestSSE_RequiresInput` 锁住。
 
 `AGENT_CALLBACK_SECRET` **不是启动必填**（和 `JWT_SECRET` 不同）：缺了只是 `/internal` 那组接口一律 500，服务其余部分照常。但填了就必须 ≥32 字节，且不能和 `JWT_SECRET` 相同。
 
@@ -632,9 +714,9 @@ pending ──► running ──┐
 
 ### 任务派发
 
-`SessionService` 建完任务立刻调 `dispatch` 把它发给 Agent（`StartTask`）。两个入口都要发：`CreateWithFirstTask` 和 `CreateTaskWithSessionID`。
+`SessionService` 建完任务立刻调 `dispatch` 把它发给 Agent（`agent.StartTask`）。现在只有一个入口：`SessionService.StartTask`（建会话不再建任务）；**幂等重放不派发**。
 
-**`dispatch` 必须在事务提交之后调，不能塞进 `Transaction` 的闭包里。** Agent 是同步的，可能几毫秒内就把 `started` 事件推回来，而那条事件按 `task_uid` 去 UPDATE —— 事务没提交的话那一行对别的连接不可见，UPDATE 匹配不到，`cas` 返回 `false`（在它眼里只是「迟到的回调」，不是错误），任务就永远停在 `pending`。这种 bug 只在 Agent 快、库慢时出现，本地几乎复现不出来。`TestCreate_DispatchesAfterCommit` 盯着它——那条用例**不能**用 `withTx`（要验的正是跨连接可见性，而 `withTx` 的事务永不提交，断言会恒为假），所以它直连 `testDB` 并自己 `t.Cleanup`。
+**`dispatch` 必须在任务落库之后调（不能塞进任何还没提交的事务闭包里）。** Agent 是同步的，可能几毫秒内就把 `started` 事件推回来，而那条事件按 `task_uid` 去 UPDATE —— 事务没提交的话那一行对别的连接不可见，UPDATE 匹配不到，`cas` 返回 `false`（在它眼里只是「迟到的回调」，不是错误），任务就永远停在 `pending`。这种 bug 只在 Agent 快、库慢时出现，本地几乎复现不出来。`TestCreate_DispatchesAfterCommit` 盯着它——那条用例**不能**用 `withTx`（要验的正是跨连接可见性，而 `withTx` 的事务永不提交，断言会恒为假），所以它直连 `testDB` 并自己 `t.Cleanup`。
 
 **派发失败就地标 `failed`，不留在 `pending`**：同步 Agent 只有这一次交接机会，交不出去就再没人推动它，留在 `pending` 就是前端一个永远转圈、还没人能解释的任务。写进 `error_msg` 的原因不带 gRPC 原文（里面是内网地址和端口）。派发失败**不让创建失败**——任务确实建出来了。
 

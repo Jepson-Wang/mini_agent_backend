@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/Jepson-Wang/mini_agent_backend/internal/agentclient"
 	"github.com/Jepson-Wang/mini_agent_backend/internal/model"
@@ -14,84 +16,70 @@ import (
 
 // ---- 任务派发 ----
 
-// 两个建任务的入口都必须把任务发给 Agent。
-func TestCreate_DispatchesToAgent(t *testing.T) {
-	t.Run("CreateWithFirstTask", func(t *testing.T) {
-		withSessionSvc(t, func(t *testing.T, s *SessionService, r *repository.Repository, ag *fakeAgent) {
-			u := seedUser(t, r)
-
-			_, task, err := s.CreateWithFirstTask(context.Background(), u,
-				ptr.To("标题"), ptr.To("帮我订张票"))
-			if err != nil {
-				t.Fatalf("CreateWithFirstTask: %v", err)
-			}
-			assertDispatched(t, ag, task, "帮我订张票")
-		})
-	})
-
-	t.Run("CreateTaskWithSessionID", func(t *testing.T) {
-		withSessionSvc(t, func(t *testing.T, s *SessionService, r *repository.Repository, ag *fakeAgent) {
-			ctx := context.Background()
-			u := seedUser(t, r)
-			sess, _, err := s.CreateWithFirstTask(ctx, u, ptr.To("标题"), nil)
-			if err != nil {
-				t.Fatalf("建会话: %v", err)
-			}
-			ag.started = nil // 只看下面这一次
-
-			task, err := s.CreateTaskWithSessionID(ctx, u, sess.SessionID, ptr.To("再来一单"))
-			if err != nil {
-				t.Fatalf("CreateTaskWithSessionID: %v", err)
-			}
-			assertDispatched(t, ag, task, "再来一单")
-		})
-	})
-}
-
-// input 为 nil 就是"先开一个空会话":会话照建,任务不建,也不派发。
-//
-// 反过来(建一个 input 为空的任务)的后果是它会被原样交给 Agent,
-// 驱动一整轮什么都没有的 LLM 循环,还白占一次配额。
-// 空白串在 handler 那层就已经归成 nil 了(CreateSessionReq.NormalizedInput)。
-func TestCreateWithFirstTask_NoInputCreatesNoTask(t *testing.T) {
+// StartTask 建完任务必须把它发给 Agent。
+func TestStartTask_DispatchesToAgent(t *testing.T) {
 	withSessionSvc(t, func(t *testing.T, s *SessionService, r *repository.Repository, ag *fakeAgent) {
 		ctx := context.Background()
 		u := seedUser(t, r)
-
-		sess, task, err := s.CreateWithFirstTask(ctx, u, ptr.To("标题"), nil)
+		sess, err := s.Create(ctx, u, ptr.To("标题"))
 		if err != nil {
-			t.Fatalf("CreateWithFirstTask: %v", err)
-		}
-		if sess == nil {
-			t.Fatal("会话还是要建出来的")
-		}
-		if task != nil {
-			t.Errorf("不该建任务,实际拿到 %+v", task)
-		}
-		if len(ag.started) != 0 {
-			t.Errorf("不该派发,实际派了 %d 次", len(ag.started))
+			t.Fatalf("建会话: %v", err)
 		}
 
-		// 库里也确实没有这个会话的任务。
-		tasks, err := r.Task.ListBySession(ctx, sess.SessionID, 10, 0)
+		task, err := s.StartTask(ctx, u, sess.SessionID, ptr.To("再来一单"), uniqueIdemKey())
 		if err != nil {
-			t.Fatalf("列任务: %v", err)
+			t.Fatalf("StartTask: %v", err)
 		}
-		if len(tasks) != 0 {
-			t.Errorf("库里有 %d 条任务,期望 0", len(tasks))
-		}
+		assertDispatched(t, ag, task, "再来一单")
 	})
 }
 
-// 这条是整件事的关键:派发必须发生在事务提交之后。
+// Create 只建会话:不建任务、不派发、不查配额。
+//
+// 建会话不再附带首个任务 —— 任务只能走 StartTask(带幂等键)。
+// 配额管的是"建任务",所以这里给一个已经用满的配额,Create 照样成功。
+func TestCreate_OnlyCreatesSession(t *testing.T) {
+	r := withTx(t)
+	ag := &fakeAgent{}
+	// 配额已经用满:任何一次 Check 都会返回 ErrTaskQuotaExceeded。
+	counter := &fakeCounter{n: 1}
+	s := NewSessionService(r, ag, quotaWith(t, counter, 1, time.Hour))
+	ctx := context.Background()
+	u := seedUser(t, r)
+
+	sess, err := s.Create(ctx, u, ptr.To("标题"))
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	if sess == nil || sess.SessionID == "" {
+		t.Fatal("会话还是要建出来的")
+	}
+	if len(ag.started) != 0 {
+		t.Errorf("不该派发,实际派了 %d 次", len(ag.started))
+	}
+	if counter.calls != 0 {
+		t.Errorf("Create 不该查配额,实际查了 %d 次", counter.calls)
+	}
+
+	// 库里也确实没有这个会话的任务。
+	tasks, err := r.Task.ListBySession(ctx, sess.SessionID, 10, 0)
+	if err != nil {
+		t.Fatalf("列任务: %v", err)
+	}
+	if len(tasks) != 0 {
+		t.Errorf("库里有 %d 条任务,期望 0", len(tasks))
+	}
+}
+
+// 这条是整件事的关键:派发必须发生在任务落库之后。
 //
 // Agent 是同步的,它可能在几毫秒内就把 started 事件推回来,而那条事件
-// 按 task_uid 去 UPDATE —— 事务没提交的话那一行对别的连接不可见,
+// 按 task_uid 去 UPDATE —— 任务没提交的话那一行对别的连接不可见,
 // UPDATE 匹配不到,cas 返回 false(在它眼里只是"迟到的回调"),
 // 任务就永远停在 pending 了。
 //
 // 验法:在假 Agent 的 StartTask 里,用**另一条连接**去查这个任务。
-// 查得到 = 事务已经提交了;查不到 = StartTask 还在事务里面被调的。
+// 查得到 = 已经提交了;查不到 = StartTask 是在提交之前被调的。
 //
 // 这条**不能**用 withTx。withTx 把整个用例包在一个永不提交的事务里,
 // 从别的连接看什么都看不见,断言会恒为假 —— 而要验的恰恰就是可见性。
@@ -113,19 +101,23 @@ func TestCreate_DispatchesAfterCommit(t *testing.T) {
 		testDB.Exec("DELETE FROM users WHERE id = ?", userID)
 	})
 
+	sess, err := s.Create(context.Background(), userID, nil)
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+
 	var visibleElsewhere bool
 	ag.onStart = func(req agentclient.StartTaskReq) {
-		// 从连接池另取一条连接查。CreateWithFirstTask 的事务把它自己那条
-		// 连接占着,所以这里拿到的一定是另一条 —— 只有提交过的数据才看得见。
+		// 从连接池另取一条连接查 —— 只有提交过的数据才看得见。
 		other := repository.New(testDB)
 		if _, err := other.Task.GetByUID(context.Background(), req.TaskUID); err == nil {
 			visibleElsewhere = true
 		}
 	}
 
-	if _, _, err := s.CreateWithFirstTask(context.Background(), userID,
-		nil, ptr.To("跑一下")); err != nil {
-		t.Fatalf("CreateWithFirstTask: %v", err)
+	if _, err := s.StartTask(context.Background(), userID, sess.SessionID,
+		ptr.To("跑一下"), uniqueIdemKey()); err != nil {
+		t.Fatalf("StartTask: %v", err)
 	}
 
 	if len(ag.started) != 1 {
@@ -133,7 +125,7 @@ func TestCreate_DispatchesAfterCommit(t *testing.T) {
 	}
 	if !visibleElsewhere {
 		t.Error("派发时别的连接还查不到这个任务 —— " +
-			"说明 StartTask 是在事务提交之前调的。Agent 推回来的 started 事件会打空,任务会永远停在 pending")
+			"说明 StartTask 是在落库之前调的。Agent 推回来的 started 事件会打空,任务会永远停在 pending")
 	}
 }
 
@@ -146,7 +138,11 @@ func TestCreate_DispatchFailureMarksTaskFailed(t *testing.T) {
 		ag.startErr = errors.New("connection refused: 10.0.0.7:50051")
 		u := seedUser(t, r)
 
-		_, task, err := s.CreateWithFirstTask(context.Background(), u, nil, ptr.To("跑一下"))
+		sess, err := s.Create(context.Background(), u, nil)
+		if err != nil {
+			t.Fatalf("建会话: %v", err)
+		}
+		task, err := s.StartTask(context.Background(), u, sess.SessionID, ptr.To("跑一下"), uniqueIdemKey())
 		// 任务确实建出来了,不该报错。
 		if err != nil {
 			t.Fatalf("派发失败不该让创建失败: %v", err)
@@ -182,7 +178,11 @@ func TestCreate_NilAgentStillCreates(t *testing.T) {
 	s := NewSessionService(r, nil, nil)
 	u := seedUser(t, r)
 
-	_, task, err := s.CreateWithFirstTask(context.Background(), u, nil, ptr.To("跑一下"))
+	sess, err := s.Create(context.Background(), u, nil)
+	if err != nil {
+		t.Fatalf("建会话: %v", err)
+	}
+	task, err := s.StartTask(context.Background(), u, sess.SessionID, ptr.To("跑一下"), uniqueIdemKey())
 	if err != nil {
 		t.Fatalf("未注入 Agent 不该让创建失败: %v", err)
 	}
@@ -229,8 +229,8 @@ func TestSessionService_AllMethodsRejectOtherUsers(t *testing.T) {
 			"SoftDelete": func() error {
 				return s.SoftDelete(ctx, intruderID, sess.SessionID)
 			},
-			"CreateTaskWithSessionID": func() error {
-				_, err := s.CreateTaskWithSessionID(ctx, intruderID, sess.SessionID, ptr.To("插一条"))
+			"StartTask": func() error {
+				_, err := s.StartTask(ctx, intruderID, sess.SessionID, ptr.To("插一条"), uniqueIdemKey())
 				return err
 			},
 			"ListTasksWithSessionID": func() error {
@@ -261,4 +261,230 @@ func TestSessionService_AllMethodsRejectOtherUsers(t *testing.T) {
 			t.Errorf("任务数 = %d, 期望 1 —— 有人往别人的会话里插进去了", len(tasks))
 		}
 	})
+}
+
+// ---- 幂等 ----
+
+// 同键重放返回同一个任务,而且只派发一次。
+//
+// 这是"断线重连不会重复建任务"的全部保证:第二次 POST 带着同一个键来,
+// 拿到的必须是第一次建出来的那个任务,Agent 不能再被派一次(否则一个问题
+// 会被执行两遍,烧两轮 LLM、重复调有副作用的工具)。
+func TestStartTask_SameKeyReturnsSameTaskAndDispatchesOnce(t *testing.T) {
+	withSessionSvc(t, func(t *testing.T, s *SessionService, r *repository.Repository, ag *fakeAgent) {
+		ctx := context.Background()
+		u := seedUser(t, r)
+		sess, err := s.Create(ctx, u, nil)
+		if err != nil {
+			t.Fatalf("建会话: %v", err)
+		}
+
+		first, err := s.StartTask(ctx, u, sess.SessionID, ptr.To("订票"), "key-a")
+		if err != nil {
+			t.Fatalf("第一次: %v", err)
+		}
+		second, err := s.StartTask(ctx, u, sess.SessionID, ptr.To("订票"), "key-a")
+		if err != nil {
+			t.Fatalf("重放: %v", err)
+		}
+
+		if second.TaskUID != first.TaskUID {
+			t.Errorf("重放拿到的 task_uid = %s, 期望原任务 %s", second.TaskUID, first.TaskUID)
+		}
+		if len(ag.started) != 1 {
+			t.Errorf("派发了 %d 次, 期望只有第一次那 1 次", len(ag.started))
+		}
+		tasks, err := r.Task.ListBySession(ctx, sess.SessionID, 10, 0)
+		if err != nil {
+			t.Fatalf("列任务: %v", err)
+		}
+		if len(tasks) != 1 {
+			t.Errorf("库里有 %d 个任务, 期望 1", len(tasks))
+		}
+	})
+}
+
+// 同键但输入或会话不同 → ErrIdempotencyKeyReused,而且不能多建任务、不能多派发。
+//
+// 只认键不比内容的话,客户端拿同一个键发了另一个问题,会悄悄拿到上一个问题的流 ——
+// 用户以为是新问题的回答,实际是旧的,比报错更难发现。
+func TestStartTask_SameKeyDifferentRequestIsRejected(t *testing.T) {
+	withSessionSvc(t, func(t *testing.T, s *SessionService, r *repository.Repository, ag *fakeAgent) {
+		ctx := context.Background()
+		u := seedUser(t, r)
+		sessA, err := s.Create(ctx, u, nil)
+		if err != nil {
+			t.Fatalf("建会话 A: %v", err)
+		}
+		sessB, err := s.Create(ctx, u, nil)
+		if err != nil {
+			t.Fatalf("建会话 B: %v", err)
+		}
+		if _, err := s.StartTask(ctx, u, sessA.SessionID, ptr.To("原问题"), "key-b"); err != nil {
+			t.Fatalf("第一次: %v", err)
+		}
+
+		if _, err := s.StartTask(ctx, u, sessA.SessionID, ptr.To("换了个问题"), "key-b"); !errors.Is(err, model.ErrIdempotencyKeyReused) {
+			t.Errorf("同键不同输入: 期望 ErrIdempotencyKeyReused, 实际 %v", err)
+		}
+		if _, err := s.StartTask(ctx, u, sessB.SessionID, ptr.To("原问题"), "key-b"); !errors.Is(err, model.ErrIdempotencyKeyReused) {
+			t.Errorf("同键不同会话: 期望 ErrIdempotencyKeyReused, 实际 %v", err)
+		}
+
+		if len(ag.started) != 1 {
+			t.Errorf("派发了 %d 次, 期望 1", len(ag.started))
+		}
+		tasks, _ := r.Task.ListBySession(ctx, sessA.SessionID, 10, 0)
+		if len(tasks) != 1 {
+			t.Errorf("会话 A 有 %d 个任务, 期望 1", len(tasks))
+		}
+	})
+}
+
+// 重放不检查配额。
+//
+// 断线重连只是想续上同一个任务的流,不该被配额挡住 —— 配额管的是"建",
+// 重放没有建。验法:第一次放行(配额没满),然后把配额拨成已满,重放必须仍然成功。
+func TestStartTask_ReplaySkipsQuota(t *testing.T) {
+	r := withTx(t)
+	ag := &fakeAgent{}
+	counter := &fakeCounter{n: 0}
+	s := NewSessionService(r, ag, quotaWith(t, counter, 1, time.Hour))
+	ctx := context.Background()
+	u := seedUser(t, r)
+	sess, err := s.Create(ctx, u, nil)
+	if err != nil {
+		t.Fatalf("建会话: %v", err)
+	}
+
+	first, err := s.StartTask(ctx, u, sess.SessionID, ptr.To("订票"), "key-q")
+	if err != nil {
+		t.Fatalf("第一次: %v", err)
+	}
+	callsAfterFirst := counter.calls
+
+	counter.n = 1 // 配额现在满了
+	again, err := s.StartTask(ctx, u, sess.SessionID, ptr.To("订票"), "key-q")
+	if err != nil {
+		t.Fatalf("配额已满时的重放应当成功, 实际: %v", err)
+	}
+	if again.TaskUID != first.TaskUID {
+		t.Errorf("重放拿到 %s, 期望 %s", again.TaskUID, first.TaskUID)
+	}
+	if counter.calls != callsAfterFirst {
+		t.Errorf("重放查了配额(%d -> %d 次)", callsAfterFirst, counter.calls)
+	}
+
+	// 对照:换一个新键就该被配额挡住,证明上面不是因为配额根本没生效。
+	if _, err := s.StartTask(ctx, u, sess.SessionID, ptr.To("订票"), "key-q2"); !errors.Is(err, model.ErrTaskQuotaExceeded) {
+		t.Errorf("新键应当被配额挡住, 实际 %v", err)
+	}
+}
+
+// 归属校验排在幂等判断之前:别人拿着我的会话 ID 和键来,只能得到 404,
+// 看不到"这个键已经用过"(那等于从键的冲突里探测会话是否存在)。
+func TestStartTask_OwnershipBeforeIdempotency(t *testing.T) {
+	withSessionSvc(t, func(t *testing.T, s *SessionService, r *repository.Repository, ag *fakeAgent) {
+		ctx := context.Background()
+		owner := seedUser(t, r)
+		intruder := seedUser(t, r)
+		sess, err := s.Create(ctx, owner, nil)
+		if err != nil {
+			t.Fatalf("建会话: %v", err)
+		}
+		if _, err := s.StartTask(ctx, owner, sess.SessionID, ptr.To("x"), "key-o"); err != nil {
+			t.Fatalf("第一次: %v", err)
+		}
+
+		if _, err := s.StartTask(ctx, intruder, sess.SessionID, ptr.To("x"), "key-o"); !errors.Is(err, model.ErrSessionNotFound) {
+			t.Errorf("期望 ErrSessionNotFound, 实际 %v", err)
+		}
+	})
+}
+
+// syncAgent 是线程安全的假 Agent,只数派发次数。
+// fakeAgent 的 started 切片没有锁,并发用例不能用它。
+type syncAgent struct {
+	fakeAgent
+	mu sync.Mutex
+	n  int
+}
+
+func (a *syncAgent) StartTask(_ context.Context, _ agentclient.StartTaskReq) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.n++
+	return nil
+}
+
+// 并发同键:两个请求同时查不到、同时 INSERT,唯一索引只放一个进去,
+// 输的那个走 ErrTaskExists → 回查 → 按重放处理。结果必须是:
+// 所有调用拿到同一个任务、只派发一次、库里只有一行。
+//
+// 这条要真的有两个连接同时写,所以不能用 withTx(单事务 = 单连接,
+// 而且约束冲突会让事务进入 25P02)。真往库里写,自己收尾。
+func TestStartTask_ConcurrentSameKey(t *testing.T) {
+	if testDB == nil {
+		t.Skip("需要 TEST_DSN")
+	}
+
+	r := repository.New(testDB)
+	ag := &syncAgent{}
+	s := NewSessionService(r, ag, nil)
+	ctx := context.Background()
+
+	userID := seedUser(t, r)
+	t.Cleanup(func() {
+		testDB.Exec("DELETE FROM tasks WHERE user_id = ?", userID)
+		testDB.Exec("DELETE FROM sessions WHERE user_id = ?", userID)
+		testDB.Exec("DELETE FROM users WHERE id = ?", userID)
+	})
+	sess, err := s.Create(ctx, userID, nil)
+	if err != nil {
+		t.Fatalf("建会话: %v", err)
+	}
+
+	const workers = 8
+	var (
+		wg    sync.WaitGroup
+		start = make(chan struct{})
+		uids  = make([]string, workers)
+		errs  = make([]error, workers)
+	)
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			<-start // 一起放跑,尽量撞在同一个窗口里
+			task, err := s.StartTask(ctx, userID, sess.SessionID, ptr.To("并发"), "key-conc")
+			errs[i] = err
+			if task != nil {
+				uids[i] = task.TaskUID
+			}
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+
+	for i, err := range errs {
+		if err != nil {
+			t.Fatalf("worker %d: %v", i, err)
+		}
+	}
+	for i := 1; i < workers; i++ {
+		if uids[i] != uids[0] {
+			t.Fatalf("worker %d 拿到 %s, worker 0 拿到 %s —— 并发同键建出了不同的任务", i, uids[i], uids[0])
+		}
+	}
+	ag.mu.Lock()
+	n := ag.n
+	ag.mu.Unlock()
+	if n != 1 {
+		t.Errorf("派发了 %d 次, 期望 1", n)
+	}
+	var rows int64
+	testDB.Raw("SELECT COUNT(*) FROM tasks WHERE user_id = ?", userID).Scan(&rows)
+	if rows != 1 {
+		t.Errorf("库里有 %d 行任务, 期望 1", rows)
+	}
 }

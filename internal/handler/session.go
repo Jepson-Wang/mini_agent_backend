@@ -20,12 +20,11 @@ import (
 // 注意每个方法的第一个业务参数都是 userID:归属校验在 service 里做
 // (SessionService.mustOwn),handler 拿到什么就传什么,不自己比对。
 type SessionService interface {
-	CreateWithFirstTask(ctx context.Context, userID int64, title, input *string) (*model.Session, *model.Task, error)
+	Create(ctx context.Context, userID int64, title *string) (*model.Session, error)
 	ListSessionsByUserID(ctx context.Context, userID int64, limit, offset int) ([]model.Session, error)
 	SessionDetail(ctx context.Context, userID int64, sessionID string) (*model.Session, error)
 	ModifyTheTitle(ctx context.Context, userID int64, sessionID string, title *string) (*model.Session, error)
 	SoftDelete(ctx context.Context, userID int64, sessionID string) error
-	CreateTaskWithSessionID(ctx context.Context, userID int64, sessionID string, input *string) (*model.Task, error)
 	ListTasksWithSessionID(ctx context.Context, userID int64, sessionID string, limit, offset int) ([]model.Task, error)
 }
 
@@ -48,8 +47,12 @@ func NewSessionHandler(svc SessionService) *SessionHandler {
 
 // Create 处理 POST /api/v1/sessions。
 //
-// 会话和它的首个任务在一个事务里建出来,一起返回 —— 客户端建完
-// 立刻就要拿 task_uid 去轮询状态,省一次往返。
+// 只建空会话。建会话不再附带首个任务:任务统一走
+// POST /sessions/:id/tasks(带幂等键、直接返回事件流)。
+//
+// ★ input 非空时回 40000 而不是悄悄忽略:忽略的话,老客户端发来的首轮问题
+// 会被静默吞掉,用户看到的是一个空会话和一个永远不会来的回答。
+// 拒绝让这个契约变更立刻可见。
 func (h *SessionHandler) Create(c *gin.Context) {
 	if !h.ready(c) {
 		return
@@ -60,8 +63,13 @@ func (h *SessionHandler) Create(c *gin.Context) {
 		return
 	}
 
-	sess, task, err := h.svc.CreateWithFirstTask(
-		c.Request.Context(), middleware.MustUserID(c), req.Title, req.NormalizedInput())
+	if req.NormalizedInput() != nil {
+		response.Fail(c, response.CodeInvalidParam,
+			"建会话不再附带首个任务,请改用 POST /sessions/:id/tasks")
+		return
+	}
+
+	sess, err := h.svc.Create(c.Request.Context(), middleware.MustUserID(c), req.Title)
 	if err != nil {
 		// ErrSessionExists 故意没登记进 errRules:它意味着 ULID 撞了,
 		// 属于内部故障,对外就是 50000。
@@ -69,10 +77,7 @@ func (h *SessionHandler) Create(c *gin.Context) {
 		return
 	}
 
-	response.OK(c, dto.SessionWithTaskResp{
-		Session: dto.NewSessionResp(sess),
-		Task:    dto.NewTaskResp(task),
-	})
+	response.OK(c, dto.NewSessionResp(sess))
 }
 
 // List 处理 GET /api/v1/sessions?limit=&offset=。
@@ -170,35 +175,6 @@ func (h *SessionHandler) Delete(c *gin.Context) {
 	}
 
 	response.OK(c, nil)
-}
-
-// CreateTask 处理 POST /api/v1/sessions/:id/tasks。
-//
-// 任务挂在会话下面,所以路径是嵌套的;而取消和查详情用的是
-// /tasks/:uid —— task_uid 全局唯一,拿到它就不必再报会话。
-func (h *SessionHandler) CreateTask(c *gin.Context) {
-	if !h.ready(c) {
-		return
-	}
-
-	id, ok := ulidParam(c, "id", "会话")
-	if !ok {
-		return
-	}
-
-	var req dto.CreateTaskReq
-	if !bindJSON(c, &req) {
-		return
-	}
-
-	task, err := h.svc.CreateTaskWithSessionID(
-		c.Request.Context(), middleware.MustUserID(c), id, req.NormalizedInput())
-	if err != nil {
-		response.FailFromError(c, err)
-		return
-	}
-
-	response.OK(c, dto.NewTaskResp(task))
 }
 
 // ListTasks 处理 GET /api/v1/sessions/:id/tasks?limit=&offset=。

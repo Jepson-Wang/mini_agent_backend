@@ -83,7 +83,7 @@ type Deps struct {
 	// 探不通只会让 /health 报 degraded,不会 500 —— 理由见 HealthHandler.Check。
 	Redis RedisProber
 
-	// SSEStream 读会话事件。传 nil 时 SSE 路由一律 500(见 handler.notWired)。
+	// SSEStream 读任务事件和任务状态。传 nil 时建任务那条 SSE 路由一律 500(见 handler.notWired)。
 	//
 	// 注意:不能把一个值为 nil 的具体指针赋给这个接口字段,
 	// 那样接口本身不是 nil,下面的 nil 判断会失效(同 Limiter 的注释)。
@@ -92,14 +92,15 @@ type Deps struct {
 	// 会回 500 而不是 panic(同 middleware.Auth 对空声明的处理)。
 	SSEStream SSEStreamService
 
+	// TaskStarter 建任务并派发(POST /sessions/:id/tasks)。生产里是 *service.SessionService。
+	// 传 nil 时那条路由一律 500;同样适用 SSEStream 上关于 nil 指针的注意事项。
+	TaskStarter TaskStarter
+
 	// SSEHub 是本副本的订阅表。传 nil 时 SSE 路由一律 500 ——
 	// hub 没了,连接数上限就算不出来,那等于没有上限。
 	SSEHub *sse.Hub
 
-	// SSEConfig 是 SSE 那一段的参数。
-	//
-	// 零值表示「没开」(config.SSE.Enabled 的零值是 false)。
-	// 这是刻意的:忘了接线只是没有这个功能,不会凭空开出一堆长连接。
+	// SSEConfig 是 SSE 那一段的参数。零值里的非法项会被 WithDefaults 换回默认值。
 	SSEConfig config.SSE
 
 	// Shutdown 是关停信号。收到后 SSE 连接会发一帧 shutdown 然后正常收尾。
@@ -187,6 +188,7 @@ func NewRouter(d Deps) *gin.Engine {
 
 		// 建任务限流只挂在会触发 LLM 循环的两条路由上,GET 和取消不限 ——
 		// 与 TaskQuota 同一条规矩:花钱的是建。
+		// (已知限制:断线重连的 POST 也算一次,会占 ChatRateLimit 的额度。)
 		// 每次调用都返回一个全新的切片:若共用一个切片再 append 末尾的 handler,
 		// 底层数组可能被复用,后一条路由会悄悄覆盖前一条的 handler,
 		// 且只在容量恰好够用时才出现,极难排查。
@@ -202,7 +204,16 @@ func NewRouter(d Deps) *gin.Engine {
 		private.GET("/sessions/:id", session.Detail)
 		private.PATCH("/sessions/:id", session.UpdateTitle)
 		private.DELETE("/sessions/:id", session.Delete)
-		private.POST("/sessions/:id/tasks", chatChain(session.CreateTask)...)
+
+		// 建任务,并直接以 SSE 返回这个任务的事件流(任务到终态后服务端关流)。
+		// 必填 Idempotency-Key 头:断线后带同一个键重新 POST 会续上同一个任务,
+		// 不会重复建。挂在私有组上,复用上面那个 middleware.Auth ——
+		// token 走 Authorization 头,和别的接口完全一致,不自己写鉴权。
+		//
+		// 路径参数是 :id,和别的 /sessions/:id 同名 ——
+		// gin 要求同一层级上的路径参数同名,混用会在启动时直接 panic。
+		sseHandler := NewSSEHandler(d.SSEStream, d.TaskStarter, d.SSEHub, d.SSEConfig, d.Shutdown)
+		private.POST("/sessions/:id/tasks", chatChain(sseHandler.CreateTask)...)
 		private.GET("/sessions/:id/tasks", session.ListTasks)
 
 		// 单个任务。task_uid 全局唯一,所以不挂在 /sessions 下面 ——
@@ -213,17 +224,6 @@ func NewRouter(d Deps) *gin.Engine {
 		task := NewTaskHandler(d.Task)
 		private.GET("/tasks/:uid", task.Detail)
 		private.POST("/tasks/:uid/cancel", task.Cancel)
-
-		// 会话级的事件流。挂在私有组上,复用上面那个 middleware.Auth ——
-		// token 走 Authorization 头,和别的接口完全一致,不自己写鉴权。
-		//
-		// 路径参数是 :id,和上面那几条 /sessions/:id 同名 ——
-		// gin 要求同一层级上的路径参数同名,混用会在启动时直接 panic。
-		//
-		// enabled=false 时路由**照常注册**,由 handler 回 503:
-		// 404 会被前端当成「接口不存在」,而它明明在,只是没开。
-		sseHandler := NewSSEHandler(d.SSEStream, d.SSEHub, d.SSEConfig, d.Shutdown)
-		private.GET("/sessions/:id/stream", sseHandler.Stream)
 	}
 
 	// ---- 服务间路由:共享密钥,没有用户身份 ----

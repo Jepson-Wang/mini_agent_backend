@@ -120,12 +120,23 @@ func seed(t *testing.T, r *repository.Repository) (userID int64, sess *model.Ses
 	if err != nil {
 		t.Fatalf("建用户: %v", err)
 	}
-	sess, task, err = NewSessionService(r, nil, nil).CreateWithFirstTask(ctx, u.ID,
-		ptr.To("测试会话"), ptr.To("跑一下"))
+	s := NewSessionService(r, nil, nil)
+	sess, err = s.Create(ctx, u.ID, ptr.To("测试会话"))
 	if err != nil {
-		t.Fatalf("建会话和任务失败: %v", err)
+		t.Fatalf("建会话失败: %v", err)
+	}
+	task, err = s.StartTask(ctx, u.ID, sess.SessionID, ptr.To("跑一下"), uniqueIdemKey())
+	if err != nil {
+		t.Fatalf("建任务失败: %v", err)
 	}
 	return u.ID, sess, task
+}
+
+var idemSeq atomic.Int64
+
+// uniqueIdemKey 每次给一个没用过的幂等键。
+func uniqueIdemKey() string {
+	return fmt.Sprintf("idem-%d", idemSeq.Add(1))
 }
 
 // ---- 任务 ----

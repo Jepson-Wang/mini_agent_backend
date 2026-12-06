@@ -12,12 +12,14 @@ import (
 type TaskRepo struct{ db *gorm.DB }
 
 // Create 插入一个任务。task_uid 由调用方生成 —— 服务层通常要在开事务之前
-// 就拿到这个 ID(见 service.SessionService.CreateWithFirstTask)。
+// 就拿到这个 ID(见 service.SessionService.StartTask)。
 // 写入成功后 t.ID / t.Status / t.CreatedAt 会被回填。
 func (r *TaskRepo) Create(ctx context.Context, t *model.Task) error {
 	err := r.db.WithContext(ctx).Create(t).Error
 	if errors.Is(err, gorm.ErrDuplicatedKey) {
-		return model.ErrTaskExists // task_uid 撞了
+		// task_uid 撞了,或者 (user_id, idempotency_key) 撞了 —— 后者是并发同键
+		// 的正常路径,调用方(SessionService.StartTask)据此回查。
+		return model.ErrTaskExists
 	}
 	// 目前 tasks.session_id 上还没建外键(Session 模型里没有 Tasks 关联),
 	// 所以这个分支暂时不会触发;等加了外键就能直接生效。
@@ -30,6 +32,24 @@ func (r *TaskRepo) Create(ctx context.Context, t *model.Task) error {
 func (r *TaskRepo) GetByUID(ctx context.Context, taskUID string) (*model.Task, error) {
 	var t model.Task
 	err := r.db.WithContext(ctx).Where("task_uid = ?", taskUID).First(&t).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil, model.ErrTaskNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &t, nil
+}
+
+// GetByIdemKey 按 (user_id, idempotency_key) 查任务,查不到返回 model.ErrTaskNotFound。
+//
+// 走唯一索引 uk_tasks_user_idem。user_id 是条件的一部分:键的作用域是用户,
+// 别人的任务即使键相同也查不到。
+func (r *TaskRepo) GetByIdemKey(ctx context.Context, userID int64, key string) (*model.Task, error) {
+	var t model.Task
+	err := r.db.WithContext(ctx).
+		Where("user_id = ? AND idempotency_key = ?", userID, key).
+		First(&t).Error
 	if errors.Is(err, gorm.ErrRecordNotFound) {
 		return nil, model.ErrTaskNotFound
 	}
