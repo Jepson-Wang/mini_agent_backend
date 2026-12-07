@@ -160,7 +160,7 @@ func main() {
 	if sseBus != nil {
 		eventNotifier = sseBus
 	}
-	eventSvc := service.NewTaskEventService(repo.TaskEvent, repo.Session, eventNotifier)
+	eventSvc := service.NewTaskEventService(repo.TaskEvent, repo.Session, repo.Task, eventNotifier)
 	events := service.NewTaskEventHandler(statusWriter, eventSvc)
 
 	// 懒连接:这里不会真去握手,Agent 没起也能正常启动,
@@ -315,9 +315,6 @@ func main() {
 		// 不能因此让一个功能整个消失。所以是 Warn 不是 fatal。
 		slog.Warn("未启用跨副本唤醒(redis.addr 为空),SSE 退化为纯轮询:事件照样落库,但推送延迟变成一个轮询周期")
 	}
-	if !cfg.SSE.Enabled {
-		slog.Warn("未启用 SSE 实时推送(sse.enabled=false),前端会退回轮询")
-	}
 
 	// 关停信号。close 它 = 让所有 SSE 连接发一帧 shutdown 然后正常收尾。
 	//
@@ -350,6 +347,10 @@ func main() {
 	// handler.SSEStreamService 完全一致,所以可以直接赋值。
 	var sseSvc handler.SSEStreamService = eventSvc
 
+	// 建任务并开流:*service.SessionService 的 StartTask 满足 handler.TaskStarter。
+	// 同样用接口类型的变量装,理由同上。
+	var taskStarter handler.TaskStarter = sessionSvc
+
 	router := handler.NewRouter(handler.Deps{
 		DB: db,
 		// /health 拿它探 Agent。探不通只降级成 degraded,不 500。
@@ -376,10 +377,11 @@ func main() {
 		// ★ 用接口类型的变量装:直接赋值也没问题(eventSvc 一定非 nil),
 		// 但写成 var sseSvc handler.SSEStreamService = eventSvc 更明确 ——
 		// 万一以后 eventSvc 变成可能为 nil 的,这里不会踩到「有类型无值」的坑。
-		SSEStream: sseSvc,
-		SSEHub:    hub,
-		SSEConfig: cfg.SSE,
-		Shutdown:  shutdownCh,
+		SSEStream:   sseSvc,
+		TaskStarter: taskStarter,
+		SSEHub:      hub,
+		SSEConfig:   cfg.SSE,
+		Shutdown:    shutdownCh,
 	})
 
 	srv := &http.Server{
@@ -412,8 +414,7 @@ func main() {
 			"rl_email", rl.EmailLimit, "rl_email_window", rl.EmailWindow.String(),
 			"rl_chat_global", rl.ChatGlobalLimit, "rl_chat_global_window", rl.ChatGlobalWindow.String(),
 			"rl_chat_user", rl.ChatUserLimit, "rl_chat_user_window", rl.ChatUserWindow.String(),
-			// SSE。enabled=false 时前端会退回轮询,记一笔省得以为它坏了。
-			"sse_enabled", cfg.SSE.Enabled,
+			// SSE。
 			"sse_poll_interval", cfg.SSE.PollInterval.String(),
 			"sse_heartbeat", cfg.SSE.Heartbeat.String(),
 			"sse_max_conn_per_session", cfg.SSE.MaxConnPerSession,

@@ -53,8 +53,8 @@ func (rlVerifier) Verify(context.Context, string) (int64, error) { return 7, nil
 
 type rlSession struct{}
 
-func (rlSession) CreateWithFirstTask(context.Context, int64, *string, *string) (*model.Session, *model.Task, error) {
-	return &model.Session{}, nil, nil
+func (rlSession) Create(context.Context, int64, *string) (*model.Session, error) {
+	return &model.Session{}, nil
 }
 
 func (rlSession) ListSessionsByUserID(context.Context, int64, int, int) ([]model.Session, error) {
@@ -70,10 +70,6 @@ func (rlSession) ModifyTheTitle(context.Context, int64, string, *string) (*model
 }
 
 func (rlSession) SoftDelete(context.Context, int64, string) error { return nil }
-
-func (rlSession) CreateTaskWithSessionID(context.Context, int64, string, *string) (*model.Task, error) {
-	return &model.Task{}, nil
-}
 
 func (rlSession) ListTasksWithSessionID(context.Context, int64, string, int, int) ([]model.Task, error) {
 	return nil, nil

@@ -14,7 +14,15 @@ const (
 	CodeNotFound         = 40400 // 资源不存在
 	CodeMethodNotAllowed = 40500 // 请求方法不被支持(NoMethod 兜底用,见 handler.NewRouter)
 	CodeConflict         = 40900 // 和资源当前状态冲突(比如去取消一个已经跑完的任务)
-	CodeQuotaExceeded    = 42900 // 超出配额
+
+	// CodeIdempotencyConflict 幂等键已经用于另一个请求(会话或输入不同)。
+	//
+	// 排在 40900 后面,同属 409 区间,但和 CodeConflict 分开:那个是
+	// "资源现在的状态不允许",这个是"这个键已经绑定了别的请求"——
+	// 客户端的处置不同,前者等状态变化,后者换一个新键。
+	CodeIdempotencyConflict = 40901
+
+	CodeQuotaExceeded = 42900 // 超出配额
 
 	// CodeRateLimited 请求被限流器拦下(登录等入口的频率限制)。
 	//
@@ -58,15 +66,6 @@ const (
 	// 而真正该做的是「退避一下再连 SSE」。
 	CodeSSEOverloaded = 50302
 
-	// CodeSSEDisabled 这个部署没开实时推送。
-	//
-	// **和 50302 分开是有意的**:50302 是「等一会儿就能连上」,
-	// 重试有用;这一条是「这条路在这个部署上不存在」,重试多少次都没用 ——
-	// 客户端该做的是**改用轮询**,而不是退避重试 SSE。
-	//
-	// 所以它的文案直接告诉客户端该换条路。
-	CodeSSEDisabled = 50303
-
 	// CodeGatewayTimeout 下游在时限内没回话。
 	//
 	// 特意和 CodeUnavailable 分开:超时意味着请求**可能已经送到并执行了**,
@@ -77,21 +76,21 @@ const (
 // codeText 是每个码的兜底文案,Fail 传空 message 时用。
 // 注意这是给人看的提示,不要把内部错误细节写进来。
 var codeText = map[int]string{
-	CodeOK:               "ok",
-	CodeInvalidParam:     "参数校验失败",
-	CodeUnauthorized:     "未认证",
-	CodeForbidden:        "无权限",
-	CodeNotFound:         "资源不存在",
-	CodeMethodNotAllowed: "请求方法不被支持",
-	CodeConflict:         "当前状态下无法执行该操作",
-	CodeQuotaExceeded:    "超出配额",
-	CodeRateLimited:      "请求过于频繁,请稍后再试",
-	CodeInternal:         "内部错误",
-	CodeUnavailable:      "服务暂时不可用,请稍后重试",
-	CodeAgentBusy:        "执行器并发任务数已达上限,请稍后重试",
-	CodeSSEOverloaded:    "实时连接数已达上限,请稍后重试",
-	CodeSSEDisabled:      "实时推送未启用,请改用轮询获取进度",
-	CodeGatewayTimeout:   "服务响应超时,请稍后重试",
+	CodeOK:                  "ok",
+	CodeInvalidParam:        "参数校验失败",
+	CodeUnauthorized:        "未认证",
+	CodeForbidden:           "无权限",
+	CodeNotFound:            "资源不存在",
+	CodeMethodNotAllowed:    "请求方法不被支持",
+	CodeConflict:            "当前状态下无法执行该操作",
+	CodeIdempotencyConflict: "这个幂等键已用于另一个请求",
+	CodeQuotaExceeded:       "超出配额",
+	CodeRateLimited:         "请求过于频繁,请稍后再试",
+	CodeInternal:            "内部错误",
+	CodeUnavailable:         "服务暂时不可用,请稍后重试",
+	CodeAgentBusy:           "执行器并发任务数已达上限,请稍后重试",
+	CodeSSEOverloaded:       "实时连接数已达上限,请稍后重试",
+	CodeGatewayTimeout:      "服务响应超时,请稍后重试",
 }
 
 // Text 返回错误码的默认文案,未登记的码返回内部错误的文案。

@@ -12,18 +12,23 @@ import "time"
 // 前端一个字都看不到。
 //
 // **不存 user_id**:归属校验走 session_id → sessions.user_id 就够了。
-// 少一列、少一个可能填错的字段;SSE 是会话级订阅,按 user 查事件这条路用不上。
+// 少一列、少一个可能填错的字段;事件流按任务读(POST /sessions/:id/tasks),
+// 归属在开流前已经由 MustOwnSession 验过,按 user 查事件这条路用不上。
 type TaskEvent struct {
 	// ID 是全局单调的自增主键,也是 SSE 帧里的 id 行。
 	//
 	// 选它当增量游标是因为它跨副本可比(不同副本写同一张表)、
 	// 断线重连时 Last-Event-ID 直接用它续传。
-	ID int64 `gorm:"primaryKey;autoIncrement"`
+	ID int64 `gorm:"primaryKey;autoIncrement;index:idx_task_events_task_id,priority:2"`
 
 	// TaskUID 是这条事件属于哪个任务。
-	TaskUID string `gorm:"type:char(26);not null;index:idx_task_events_task_seq,priority:1"`
+	//
+	// idx_task_events_task_id 是 (task_uid, id):POST 任务流按任务做增量读
+	// (WHERE task_uid=? AND id>? ORDER BY id),这个形状正好一次走完。
+	TaskUID string `gorm:"type:char(26);not null;index:idx_task_events_task_seq,priority:1;index:idx_task_events_task_id,priority:1"`
 
-	// SessionID 是这条事件属于哪个会话。SSE 按会话订阅,增量读也按它过滤。
+	// SessionID 是这条事件属于哪个会话。事件流按任务读,不再按它过滤;
+	// 留着是因为通知(Publish)的唤醒键是会话,订阅方按它找人。
 	SessionID string `gorm:"type:char(26);not null;index:idx_task_events_session_id,priority:1"`
 
 	// Seq 是任务内的序号,和 gRPC 事件的 seq 对齐,调试时能对上 Agent 侧的原序列。

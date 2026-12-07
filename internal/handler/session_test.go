@@ -33,16 +33,15 @@ type fakeSession struct {
 	gotUserID int64
 	gotSID    string
 	gotTitle  *string
-	gotInput  *string
 	gotLimit  int
 	gotOffset int
 	calls     int
 }
 
-func (f *fakeSession) CreateWithFirstTask(_ context.Context, userID int64, title, input *string) (*model.Session, *model.Task, error) {
+func (f *fakeSession) Create(_ context.Context, userID int64, title *string) (*model.Session, error) {
 	f.calls++
-	f.gotUserID, f.gotTitle, f.gotInput = userID, title, input
-	return f.sess, f.task, f.err
+	f.gotUserID, f.gotTitle = userID, title
+	return f.sess, f.err
 }
 
 func (f *fakeSession) ListSessionsByUserID(_ context.Context, userID int64, limit, offset int) ([]model.Session, error) {
@@ -67,12 +66,6 @@ func (f *fakeSession) SoftDelete(_ context.Context, userID int64, sessionID stri
 	f.calls++
 	f.gotUserID, f.gotSID = userID, sessionID
 	return f.err
-}
-
-func (f *fakeSession) CreateTaskWithSessionID(_ context.Context, userID int64, sessionID string, input *string) (*model.Task, error) {
-	f.calls++
-	f.gotUserID, f.gotSID, f.gotInput = userID, sessionID, input
-	return f.task, f.err
 }
 
 func (f *fakeSession) ListTasksWithSessionID(_ context.Context, userID int64, sessionID string, limit, offset int) ([]model.Task, error) {
@@ -174,8 +167,8 @@ func TestSessionRoutes_NilServiceFailsClosed(t *testing.T) {
 // ---- POST /sessions ----
 
 func TestCreateSession_OK(t *testing.T) {
-	svc := &fakeSession{sess: sampleSession(), task: sampleTask()}
-	w := req(sessionRouter(svc), http.MethodPost, "/api/v1/sessions", `{"title":"订机票","input":"帮我订张票"}`)
+	svc := &fakeSession{sess: sampleSession()}
+	w := req(sessionRouter(svc), http.MethodPost, "/api/v1/sessions", `{"title":"订机票"}`)
 
 	if got := decode(t, w); got.Code != response.CodeOK {
 		t.Fatalf("code = %d, body=%s", got.Code, w.Body.String())
@@ -188,50 +181,70 @@ func TestCreateSession_OK(t *testing.T) {
 		t.Errorf("title = %v", svc.gotTitle)
 	}
 
-	// 会话和首个任务要一起返回,客户端建完就得拿 task_uid 去轮询。
+	// 只返回会话本身:不再有 session / task 两层,也不带 user_id。
 	data := dataOf(t, w)
-	if data["session"] == nil || data["task"] == nil {
-		t.Fatalf("session 和 task 都该有: %s", w.Body.String())
+	if data["session_id"] != sampleSID {
+		t.Errorf("data 里应当直接是会话: %s", w.Body.String())
+	}
+	for _, k := range []string{"session", "task", "user_id"} {
+		if _, ok := data[k]; ok {
+			t.Errorf("响应里不该有 %q: %s", k, w.Body.String())
+		}
 	}
 }
 
-// 两个字段都可空:允许先开一个空会话。
+// 标题可空:允许先开一个空会话。
 func TestCreateSession_EmptyBody(t *testing.T) {
-	svc := &fakeSession{sess: sampleSession(), task: sampleTask()}
+	svc := &fakeSession{sess: sampleSession()}
 	w := req(sessionRouter(svc), http.MethodPost, "/api/v1/sessions", `{}`)
 
 	if got := decode(t, w); got.Code != response.CodeOK {
 		t.Fatalf("code = %d, body=%s", got.Code, w.Body.String())
 	}
-	if svc.gotTitle != nil || svc.gotInput != nil {
-		t.Errorf("空 body 应当传 nil,实际 title=%v input=%v", svc.gotTitle, svc.gotInput)
+	if svc.gotTitle != nil {
+		t.Errorf("空 body 应当传 nil,实际 title=%v", svc.gotTitle)
 	}
 }
 
-// 建会话这一侧不一样:input 只有空白等于"先开个空会话",
-// 是正常用法而不是坏请求 —— 回 200,但传给 service 的是 nil,
-// 于是那一趟不建任务、不派发。
-func TestCreateSession_BlankInputCreatesNoTask(t *testing.T) {
-	for _, body := range []string{`{"input":""}`, `{"input":"   "}`, `{"title":"订机票","input":"\t\n"}`} {
+// 建会话不再附带首个任务:input 非空(去空白后)→ 40000,提示改用 POST /sessions/:id/tasks,
+// 而且 service 一次都不能被调用(会话不能建出来)。
+//
+// 拒绝而不是悄悄忽略:忽略的话,老客户端发来的首轮问题会被静默吞掉,
+// 用户看到的是一个空会话和一个永远不会来的回答。
+func TestCreateSession_RejectsInput(t *testing.T) {
+	for _, body := range []string{
+		`{"input":"帮我订张票"}`,
+		`{"title":"订机票","input":"  帮我订张票  "}`,
+	} {
+		svc := &fakeSession{sess: sampleSession()}
+		w := req(sessionRouter(svc), http.MethodPost, "/api/v1/sessions", body)
+
+		got := decode(t, w)
+		if got.Code != response.CodeInvalidParam {
+			t.Fatalf("body=%s: code = %d, 期望 %d (body=%s)", body, got.Code, response.CodeInvalidParam, w.Body.String())
+		}
+		if !strings.Contains(got.Message, "POST /sessions/:id/tasks") {
+			t.Errorf("body=%s: 提示里没说该改用哪个接口: %q", body, got.Message)
+		}
+		if svc.calls != 0 {
+			t.Errorf("body=%s: 被拒绝的请求不该走到 service", body)
+		}
+	}
+}
+
+// input 只有空白(或空串)等于没带:回 200,正常建空会话。
+// 不误伤那些总是把 input 字段带上、只是留空的客户端。
+func TestCreateSession_BlankInputIsIgnored(t *testing.T) {
+	for _, body := range []string{`{"input":""}`, `{"input":"   "}`, `{"title":"订机票","input":"\t\n"}`, `{"input":null}`} {
 		svc := &fakeSession{sess: sampleSession()}
 		w := req(sessionRouter(svc), http.MethodPost, "/api/v1/sessions", body)
 
 		if got := decode(t, w); got.Code != response.CodeOK {
 			t.Fatalf("body=%s: code = %d, body=%s", body, got.Code, w.Body.String())
 		}
-		if svc.gotInput != nil {
-			t.Errorf("body=%s: 该给 service 传 nil,实际 %q", body, *svc.gotInput)
+		if svc.calls != 1 {
+			t.Errorf("body=%s: service 被调 %d 次, 期望 1", body, svc.calls)
 		}
-	}
-}
-
-// 有正文的话去掉首尾空白再往下传。
-func TestCreateSession_TrimsInput(t *testing.T) {
-	svc := &fakeSession{sess: sampleSession(), task: sampleTask()}
-	req(sessionRouter(svc), http.MethodPost, "/api/v1/sessions", `{"input":"  帮我订张票  "}`)
-
-	if svc.gotInput == nil || *svc.gotInput != "帮我订张票" {
-		t.Errorf("input = %v, 期望去掉首尾空白", svc.gotInput)
 	}
 }
 
@@ -241,7 +254,7 @@ func TestCreateSession_RejectsOversized(t *testing.T) {
 		`{"title":"` + strings.Repeat("好", 129) + `"}`,
 		`{"input":"` + strings.Repeat("好", 8001) + `"}`,
 	} {
-		svc := &fakeSession{sess: sampleSession(), task: sampleTask()}
+		svc := &fakeSession{sess: sampleSession()}
 		w := req(sessionRouter(svc), http.MethodPost, "/api/v1/sessions", body)
 
 		if got := decode(t, w); got.Code != response.CodeInvalidParam {
@@ -459,57 +472,9 @@ func TestDeleteSession_AlreadyGone(t *testing.T) {
 	}
 }
 
-// ---- /sessions/:id/tasks ----
-
-// 建任务时 input 是必填的:建空会话说得通,建一个没有输入的任务说不通。
-// 空串和纯空白也算没填。required 单独用挡不住它们:Input 是 *string,
-// required 对指针只判 nil —— 少了 notblank 的话 {"input":""} 会一路进到
-// service,建出一个空任务派给 Agent 空跑一轮。
-func TestCreateTask_RequiresInput(t *testing.T) {
-	for _, body := range []string{`{}`, `{"input":null}`, `{"input":""}`, `{"input":"   "}`} {
-		svc := &fakeSession{task: sampleTask()}
-		w := req(sessionRouter(svc), http.MethodPost, "/api/v1/sessions/"+sampleSID+"/tasks", body)
-
-		if got := decode(t, w); got.Code != response.CodeInvalidParam {
-			t.Errorf("body=%s: code = %d, 期望 %d", body, got.Code, response.CodeInvalidParam)
-		}
-		if svc.calls != 0 {
-			t.Errorf("body=%s: 不该走到 service", body)
-		}
-	}
-}
-
-func TestCreateTask_OK(t *testing.T) {
-	svc := &fakeSession{task: sampleTask()}
-	w := req(sessionRouter(svc), http.MethodPost, "/api/v1/sessions/"+sampleSID+"/tasks", `{"input":"再订一张"}`)
-
-	if got := decode(t, w); got.Code != response.CodeOK {
-		t.Fatalf("code = %d, body=%s", got.Code, w.Body.String())
-	}
-	if svc.gotSID != sampleSID {
-		t.Errorf("sessionID = %q", svc.gotSID)
-	}
-	if svc.gotInput == nil || *svc.gotInput != "再订一张" {
-		t.Errorf("input = %v", svc.gotInput)
-	}
-	// 任务响应同样不能带自增主键和 user_id。
-	data := dataOf(t, w)
-	for _, k := range []string{"id", "user_id"} {
-		if _, ok := data[k]; ok {
-			t.Errorf("响应里出现了 %q: %s", k, w.Body.String())
-		}
-	}
-}
-
-// 正文两侧的空白去掉再往下传:它会跟着进库,也会跟着发给 Agent。
-func TestCreateTask_TrimsInput(t *testing.T) {
-	svc := &fakeSession{task: sampleTask()}
-	req(sessionRouter(svc), http.MethodPost, "/api/v1/sessions/"+sampleSID+"/tasks", `{"input":"  再订一张  "}`)
-
-	if svc.gotInput == nil || *svc.gotInput != "再订一张" {
-		t.Errorf("input = %v, 期望去掉首尾空白", svc.gotInput)
-	}
-}
+// ---- GET /sessions/:id/tasks ----
+//
+// POST /sessions/:id/tasks(建任务并开流)在 sse_test.go。
 
 func TestListTasks_EmptyIsArrayNotNull(t *testing.T) {
 	w := req(sessionRouter(&fakeSession{tasks: nil}), http.MethodGet, "/api/v1/sessions/"+sampleSID+"/tasks", "")

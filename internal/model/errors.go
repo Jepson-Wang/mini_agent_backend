@@ -66,12 +66,12 @@ var (
 	// 而 SSE 只是这条链路上的一环。
 	ErrSSEOverloaded = errors.New("sse overloaded")
 
-	// ErrSSEDisabled 这个部署没开实时推送。
+	// ErrIdempotencyKeyReused 同一个幂等键被用在了另一个请求上
+	// (会话不同,或者输入不同)。
 	//
-	// 和 ErrSSEOverloaded 分开是有意的:前者是「等有连接被关掉就能连」,
-	// 重试有用;这一条是「这条路在这个部署上不存在」,重试多少次都没用,
-	// 客户端该做的是改用轮询。
-	ErrSSEDisabled = errors.New("sse disabled")
+	// 对外是 409:请求本身没毛病,是这个键已经绑定了别的请求。
+	// 客户端该换一个新键,而不是重试 —— 重试多少次都是同一个结果。
+	ErrIdempotencyKeyReused = errors.New("idempotency key reused")
 
 	// ErrUserDisabled 账号不可登录(封禁、注销等)。
 	//

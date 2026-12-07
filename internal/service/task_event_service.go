@@ -58,12 +58,17 @@ type TaskEventRecorder interface {
 // 截断、通知这些逻辑不该为了验一行代码就去连库。
 type eventStore interface {
 	Append(ctx context.Context, ev *model.TaskEvent) error
-	ListSince(ctx context.Context, sessionID string, afterID int64, limit int) ([]model.TaskEvent, error)
+	ListTaskSince(ctx context.Context, taskUID string, afterID int64, limit int) ([]model.TaskEvent, error)
 }
 
 // sessionLookup 是取会话需要的能力,生产实现是 *repository.SessionRepo。
 type sessionLookup interface {
 	GetByID(ctx context.Context, sessionID string) (*model.Session, error)
+}
+
+// taskLookup 是按 task_uid 取任务需要的能力,生产实现是 *repository.TaskRepo。
+type taskLookup interface {
+	GetByUID(ctx context.Context, taskUID string) (*model.Task, error)
 }
 
 // TaskEventService 负责任务事件的记录与读取。
@@ -74,7 +79,7 @@ type sessionLookup interface {
 //
 // ## nil 接收者也是安全的
 //
-// 三个方法都先判 `s == nil` 再干活。原因是接线方有可能把一个
+// 几个方法都先判 `s == nil` 再干活。原因是接线方有可能把一个
 // **值为 nil 的 *TaskEventService** 塞进接口字段 ——
 // 那时候接口本身不是 nil,调用方的 `== nil` 判不出来,
 // 一调方法就在 nil 指针上炸。这里返回错误而不是 panic:
@@ -82,6 +87,7 @@ type sessionLookup interface {
 type TaskEventService struct {
 	events   eventStore
 	sessions sessionLookup
+	tasks    taskLookup
 	notifier EventNotifier
 }
 
@@ -94,12 +100,12 @@ type TaskEventService struct {
 // **参数用的是未导出的接口(eventStore / sessionLookup),这不是笔误。**
 // Go 允许导出函数用未导出的接口作参数,而且外部包**不需要引用接口名**:
 // 传 *repository.TaskEventRepo 进去,编译器自己做隐式接口满足检查。
-// 所以接线方写起来还是 `service.NewTaskEventService(repo.TaskEvent, repo.Session, notifier)`。
+// 所以接线方写起来还是 `service.NewTaskEventService(repo.TaskEvent, repo.Session, repo.Task, notifier)`。
 //
 // 这样定的理由:service 层不碰 gorm,更重要的是测试能塞一个内存实现 ——
 // 截断、通知、归属这些逻辑不该为了验一行代码就去连库。
 func NewTaskEventService(events eventStore, sessions sessionLookup,
-	notifier EventNotifier) *TaskEventService {
+	tasks taskLookup, notifier EventNotifier) *TaskEventService {
 
 	s := &TaskEventService{notifier: notifier}
 	// 显式判空再赋值:传进来的 nil 指针会变成一个**非 nil 的接口**
@@ -110,6 +116,9 @@ func NewTaskEventService(events eventStore, sessions sessionLookup,
 	}
 	if !isNilPointer(sessions) {
 		s.sessions = sessions
+	}
+	if !isNilPointer(tasks) {
+		s.tasks = tasks
 	}
 	return s
 }
@@ -144,7 +153,7 @@ func (s *TaskEventService) RecordEvent(ctx context.Context, ev TaskEventRecord) 
 		return errors.New("事件表未配置,无法记录事件")
 	}
 	if ev.SessionID == "" {
-		// 没有 session_id 就归不到任何会话上,这条事件谁都读不到。
+		// 没有 session_id 就归不到任何会话,唤醒信号(键是会话)发不出去,
 		// 这是接线错误(session_id 没有一路带下来),不是正常输入。
 		return errors.New("事件缺少 session_id,无法记录")
 	}
@@ -213,13 +222,14 @@ func (s *TaskEventService) MustOwnSession(ctx context.Context, userID int64, ses
 	return nil
 }
 
-// ListEvents 读该会话的增量事件:id > afterID 的,按 id 升序,最多 limit 条。
+// ListTaskEvents 读该任务的增量事件:id > afterID 的,按 id 升序,最多 limit 条。
 //
-// **调用方必须先调 MustOwnSession。** 这个方法按 session_id 读,
-// 它自己不认用户身份 —— 事件表里没存 user_id(少一列、少一个可能填错的字段),
-// 归属只能靠会话表推。鉴权在 service 层的 MustOwnSession 里做,
+// **调用方必须先调 MustOwnSession,并且保证 taskUID 属于那个会话**
+// (SSE handler 的 taskUID 来自 StartTask 刚返回的任务,而 StartTask 校验过归属)。
+// 这个方法按 task_uid 读,它自己不认用户身份 —— 事件表里没存 user_id
+// (少一列、少一个可能填错的字段),归属只能靠会话表推。
 // handler 里出现 if sess.UserID != userID 就是层错了。
-func (s *TaskEventService) ListEvents(ctx context.Context, sessionID string,
+func (s *TaskEventService) ListTaskEvents(ctx context.Context, taskUID string,
 	afterID int64, limit int) ([]model.TaskEvent, error) {
 
 	if s == nil {
@@ -228,11 +238,29 @@ func (s *TaskEventService) ListEvents(ctx context.Context, sessionID string,
 	if s.events == nil {
 		return nil, errors.New("事件表未配置,无法读取事件")
 	}
-	evs, err := s.events.ListSince(ctx, sessionID, afterID, limit)
+	evs, err := s.events.ListTaskSince(ctx, taskUID, afterID, limit)
 	if err != nil {
-		return nil, fmt.Errorf("读取会话 %s 的事件: %w", sessionID, err)
+		return nil, fmt.Errorf("读取任务 %s 的事件: %w", taskUID, err)
 	}
 	return evs, nil
+}
+
+// GetTask 按 task_uid 读任务当前状态,给 POST 任务流判断"到终态了没有"。
+//
+// 同 ListTaskEvents:不认用户身份,调用方必须已经证明这个任务是本人的。
+// 查不到返回 model.ErrTaskNotFound(仓库层已翻译)。
+func (s *TaskEventService) GetTask(ctx context.Context, taskUID string) (*model.Task, error) {
+	if s == nil {
+		return nil, errors.New("事件服务未配置,无法读取任务")
+	}
+	if s.tasks == nil {
+		return nil, errors.New("任务仓库未配置,无法读取任务")
+	}
+	t, err := s.tasks.GetByUID(ctx, taskUID)
+	if err != nil {
+		return nil, err // 仓库层已翻译成 model.ErrTaskNotFound
+	}
+	return t, nil
 }
 
 // truncateEventPayload 按**字符数**截断事件 payload。

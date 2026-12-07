@@ -187,18 +187,15 @@ type JWT struct {
 // 事件本身在数据库里,Redis Pub/Sub 只做「有更新了」的唤醒信号:
 // 信号丢了不丢数据,只丢实时性(还有定时轮询兜底)。
 //
-// ## 零值是"关掉"
+// ## 没有开关
 //
-// 别的配置段零值是"用默认值",这里不一样:SSE.Enabled 的零值(false)是"关"。
-// 这样更安全 —— 忘了接线只是没有这个功能,不会凭空开出一堆长连接。
-// 从配置文件加载的路径不受影响:默认值是开着的(见 defaults)。
+// ★ 这一段曾经有 enabled。删掉它是因为建任务现在只剩 POST /sessions/:id/tasks
+// 这一条路,而它直接返回事件流 —— 开关一关,整个"发起对话"的能力就没了,
+// 不能让一个配置项把核心功能关掉。
+//
+// 配置是 yaml.Strict():旧配置里残留的 enabled 会让启动报错。这是故意的 ——
+// 静默忽略的话,运维以为关掉了 SSE(实际关不掉),比启动失败更难查。
 type SSE struct {
-	// Enabled 是不是开着这个功能。
-	//
-	// 关掉时路由**照常注册**,接口回 50300:前端拿到 503 会退回轮询,
-	// 而 404 会被当成「接口不存在」—— 那是误导,接口明明在,只是没开。
-	Enabled bool `yaml:"enabled"`
-
 	// PollInterval 兜底轮询的间隔。
 	//
 	// 唤醒信号可能丢(Redis 抖动、副本重启),所以除了信号还要定时读一次库。
@@ -307,9 +304,7 @@ const (
 //   - max_replay_per_drain=0 → 一轮推送都发不出去(游标推不动,连接等于白开)。
 //
 // 任何一个 0 都只会让这个功能「看起来配了,实际不工作」,
-// 所以一律换回默认值。真正想关掉整个功能,用 sse.enabled=false。
-//
-// Enabled 不在这里动:false 就是一个有意义的开关(关掉),不能替人做主。
+// 所以一律换回默认值。这一段没有"关掉"的选项(见 SSE 的注释)。
 func (s SSE) WithDefaults() SSE {
 	if s.PollInterval <= 0 {
 		s.PollInterval = DefaultSSEPollInterval
@@ -368,10 +363,7 @@ func defaults() Config {
 			ChatGlobalLimit: 5, ChatGlobalWindow: time.Second,
 			ChatUserLimit: 10, ChatUserWindow: time.Minute,
 		},
-		// SSE 默认开着:它是增量能力,前端不用它就退回轮询,不影响主流程。
-		// 关掉它的理由应该是"这个部署的 nginx 配不对 SSE",而不是"先留着以后再说"。
 		SSE: SSE{
-			Enabled:           true,
 			PollInterval:      DefaultSSEPollInterval,
 			Heartbeat:         DefaultSSEHeartbeat,
 			MaxConnPerSession: DefaultSSEMaxConnPerSession,
@@ -527,14 +519,11 @@ func (c *Config) applyEnv() error {
 	}
 	setStringSlice(&c.Server.TrustedProxies, "TRUSTED_PROXIES")
 
-	// SSE。enabled 是唯一的开关,其余几个是阈值和间隔。
+	// SSE。都是阈值和间隔,没有开关。
 	//
 	// 注意 setInt 对空值是"不覆盖",所以 SSE_MAX_CONN_TOTAL=0 是能传进来的 ——
 	// 而 0 在这一段**不是**"关掉这一层"(见 SSE.WithDefaults),
 	// Load 之后会被换回默认值。
-	if err := setBool(&c.SSE.Enabled, "SSE_ENABLED"); err != nil {
-		return err
-	}
 	if err := setDuration(&c.SSE.PollInterval, "SSE_POLL_INTERVAL"); err != nil {
 		return err
 	}
@@ -592,29 +581,6 @@ func setInt(dst *int, env string) error {
 		return fmt.Errorf("%s=%q 不是合法的整数: %w", env, v, err)
 	}
 	*dst = n
-	return nil
-}
-
-// setBool 读布尔型环境变量。没设或是空串就不动 dst。
-//
-// 真值认 true/1/yes/on,假值认 false/0/no/off,不分大小写。
-//
-// **认不出来要报错**:一个拼错的开关比一个没配的开关危险得多 ——
-// 前者会让运维以为 SSE 关掉了(其实还开着),或者反过来以为开着(其实没开)。
-// 静默当成 false 的话,第二种情况会一直没人发现。
-func setBool(dst *bool, env string) error {
-	v := strings.TrimSpace(os.Getenv(env))
-	if v == "" {
-		return nil
-	}
-	switch strings.ToLower(v) {
-	case "1", "true", "yes", "on":
-		*dst = true
-	case "0", "false", "no", "off":
-		*dst = false
-	default:
-		return fmt.Errorf("%s=%q 不是合法的布尔值(例:true / false / 1 / 0)", env, v)
-	}
 	return nil
 }
 
